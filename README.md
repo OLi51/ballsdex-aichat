@@ -8,6 +8,8 @@ through function calling, so it answers from your bot's real data instead of mak
 ## Features
 
 - **Talk naturally** — mention the bot, DM it, or run `/chat`. `/forget` clears a channel's memory.
+  The AI knows who it's answering in a busy channel, and its replies **never ping anyone**: a
+  mention in a reply shows as a name but notifies no one, and `@everyone`/`@here` do nothing.
 - **Knows your bot** — the bot's name and collectible name (and your `/about` description, if you've
   customized it) are baked into every request, so the AI stays in character as *your* bot.
 - **Reads live game data** — the speaker's own collection is always available (it can never read
@@ -31,8 +33,9 @@ through function calling, so it answers from your bot's real data instead of mak
   setup, no stray mentions of a currency your game doesn't have.
 - **Optional web search** — off by default; when on, uses Gemini's built-in Google Search grounding to
   answer with current information.
-- **Always-on model fallback** — list backup models; if the primary hits its quota or errors, the next
-  one is used automatically, so the bot keeps working. A model that has spent its daily quota is
+- **Always-on model fallback** — list backup models; if the primary hits its quota, errors, or can't
+  be reached, the next one is used automatically, so the bot keeps working. (A rejected API key
+  stops right there instead — every model would reject it the same way.) A model that has spent its daily quota is
   remembered and skipped to the back of the queue until it resets, rather than being retried into a
   rejection every turn.
 - **Built for shared keys** — every Gemini call goes through a rate-limited queue, so one API key used
@@ -48,7 +51,7 @@ Add this to your instance's `config/extra.toml`:
 
 ```toml
 [[ballsdex.packages]]
-location = "git+https://github.com/OLi51/ballsdex-aichat.git@1.5.0"
+location = "git+https://github.com/OLi51/ballsdex-aichat.git@1.5.1"
 path = "aichat"
 enabled = true
 ```
@@ -73,6 +76,12 @@ docker compose down && docker compose up -d
 If you forget to bump the version in `extra.toml`, nothing changes — the pinned tag is what gets
 installed. Check the [releases page](https://github.com/OLi51/ballsdex-aichat/releases) for what's
 new; anything that needs a settings change or a migration is called out in the release notes.
+
+**1.5.1 renamed the Python distribution** from `ballsdex-aichat` to `aichat`, so it matches
+`path = "aichat"` (the package index builds its install snippet from that name). The repository,
+the import path and the snippet above are unchanged, and Docker builds need nothing. If you
+installed the package some other way, run `pip uninstall ballsdex-aichat` before installing 1.5.1,
+so two distributions don't both claim the same files.
 
 ## Setup
 
@@ -175,7 +184,13 @@ and benching a good model over one busy minute would be far worse than the waste
 This is remembered in the database, so it survives a restart, and it expires by itself at Pacific
 midnight — a new day is simply a new row. An exhausted model is *demoted, never dropped*: that
 belief comes from a single API response, so it still gets tried as a last resort rather than risking
-an empty chain and a silent bot. You can see which models are flagged under **Daily usage**.
+an empty chain and a silent bot. If a flagged model answers after all, the flag is cleared on the
+spot. You can see which models are flagged under **Daily usage**.
+
+Once **every** model in the chain is flagged, the bot answers with the "back tomorrow" line without
+making any request — trying models that have each just said "not until tomorrow" would only add
+rejected requests. One turn every 30 minutes still runs the chain as a probe, so the bot comes back
+by itself if a flag was wrong or you raised your quota mid-day (by enabling billing, say).
 
 **`user_cooldown_seconds`** (default 10) is the minimum gap between one person's messages, across
 **both** `/chat` and mentions/DMs — one shared budget per person. Previously `/chat` had a hardcoded
@@ -183,6 +198,14 @@ an empty chain and a silent bot. You can see which models are flagged under **Da
 for one person to drain a shared key; splitting the limit per path just relocates that problem.
 Mentions sent too soon get a ⏳ reaction, `/chat` gets a quiet ephemeral note — neither costs an API
 request. Set to 0 to disable.
+
+Separately from the cooldown, **each person can have only one message waiting at a time**: while
+their last message is still queued or being answered, another one gets the same ⏳ or note. The
+cooldown spaces out *arrivals*, but when replies are slow (a busy queue, a multi-lookup question),
+one fast talker could otherwise still line up several turns ahead of everybody else.
+
+A message the bot ignores — in a channel outside `allowed_channel_ids` — gets no reaction and does
+not use up the person's cooldown.
 
 This one is about **fairness, not quota**. The rate limiter already stops the bot bursting past your
 per-minute quota, and the daily budget covers the day; what the cooldown prevents is one fast talker
@@ -196,8 +219,10 @@ Google's free daily quotas do. Set it if you'd rather the bot go quiet on its ow
 every request start failing mid-conversation when the real quota runs out. The free tier gives
 roughly 500 requests/day *per model*, so a primary and a fallback is ~1,000.
 
-A turn already in flight is allowed to finish, so the budget can overshoot slightly rather than
-abandoning a reply it has already paid for.
+The budget is checked when a turn actually starts, not when the message arrives, so messages that
+were waiting in the queue when the budget ran out get the "back tomorrow" line instead of all
+running anyway. The one turn already running is allowed to finish, so the budget can overshoot by
+that turn's few requests rather than abandoning a reply it has already paid for.
 
 The budget is **global to the bot, not per Discord server**. It protects your API key, and the key
 is what all your servers share — so a busy server can spend the day's budget and a quiet one will
@@ -205,6 +230,15 @@ find the bot resting. It's also global to the *host*: the day boundary is US Pac
 where your server is or what timezone it's set to, because that's when Google's quota actually
 resets. A budget counting your local midnight would either free up while the real quota was still
 exhausted, or stay locked for hours after it had already refilled.
+
+## Development
+
+The tests run the real package against stand-ins for Ballsdex core (`tests/stubs/`), a throwaway
+SQLite database and a fake Gemini, so no bot, key or network is needed:
+
+```
+uv run --group dev pytest
+```
 
 ## License
 

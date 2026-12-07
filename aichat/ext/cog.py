@@ -1,6 +1,10 @@
+import contextlib
 import logging
 import math
-from typing import TYPE_CHECKING
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Awaitable, Callable
 
 import discord
 from discord import app_commands
@@ -10,9 +14,9 @@ from google.genai import types
 from ballsdex.core.utils.formatting import pagify
 from settings.models import settings
 
-from .client import run_chat
+from .client import FALLBACK_REPLY, is_key_error, run_chat
 from .gemini_queue import GeminiQueue, QueueFullError
-from .quota import BudgetExhaustedError, DailyBudget, UserCooldown
+from .quota import BudgetExhaustedError, ChainExhaustedError, DailyBudget, UserCooldown
 from ..models import AIChatSettings, ChatMessage
 
 if TYPE_CHECKING:
@@ -36,8 +40,58 @@ BUDGET_SPENT_REPLY = (
 # fast still gets told, without the throttle itself becoming the spam.
 COOLDOWN_REACTION = "⏳"
 
+# The reply is free-form generated text, and the bot sets no restrictive allowed_mentions default,
+# so a reply containing a user, role or @everyone mention would actually ping it — and a user can
+# simply ask for one. Nothing the AI says should ever notify anyone.
+NO_PINGS = discord.AllowedMentions.none()
 
-def _build_system_prompt(personality: str) -> str:
+_MENTION_RE = re.compile(r"<(@[!&]?|#)(\d{15,21})>")
+
+
+def _readable(
+    text: str,
+    *,
+    bot_id: int,
+    user_name: Callable[[int], str | None],
+    role_name: Callable[[int], str | None],
+    channel_name: Callable[[int], str | None],
+) -> str:
+    """
+    Raw Discord mention codes turned into the names people actually see, and the bot's own removed.
+
+    History used to store raw codes like `<@123456789012345678>`: the model can't tell who that is,
+    and if it repeats the code, Discord renders it as a mention. A lookup that finds nothing still
+    yields readable text rather than the raw code.
+    """
+
+    def replace(match: re.Match) -> str:
+        kind, ident = match[1], int(match[2])
+        if kind in ("@", "@!"):
+            if ident == bot_id:
+                return ""
+            return f"@{user_name(ident) or 'someone'}"
+        if kind == "@&":
+            return f"@{role_name(ident) or 'a role'}"
+        return f"#{channel_name(ident) or 'a channel'}"
+
+    return _MENTION_RE.sub(replace, text).strip()
+
+
+@dataclass
+class _Turn:
+    """One accepted message, waiting for or getting its reply."""
+
+    channel_id: int
+    author_id: int
+    author_name: str
+    text: str
+
+    @property
+    def history_line(self) -> str:
+        return f"{self.author_name}: {self.text}"
+
+
+def _build_system_prompt(personality: str, speaker: str | None = None) -> str:
     """
     Bake the bot's identity into every request by prepending the core Ballsdex settings
     (the same values that name the bot everywhere else) ahead of the admin-authored
@@ -51,6 +105,10 @@ def _build_system_prompt(personality: str) -> str:
       say "countryball" — otherwise the AI would introduce itself with the wrong collectible.
     - A behavioral guard tells the AI not to over-play its "I'm just a collector bot" identity
       or hide behind it to refuse ordinary requests.
+    - `speaker` names who sent the message being answered. A channel's history mixes several people,
+      while the "my collection" tools only ever read the current speaker's data — without being told
+      who that is, the model would happily answer Bob's "what's my rarest?" from Alice's answer a
+      few messages up.
     """
     bot_name = settings.bot_name
     collectible = settings.collectible_name
@@ -84,26 +142,42 @@ def _build_system_prompt(personality: str) -> str:
         + (personality.strip() or "Be warm, brief, and friendly.")
     )
 
+    if speaker:
+        parts.append(
+            f"--- This turn ---\nYou are replying to {speaker}, who sent the latest message. Earlier "
+            "messages may be from other people; each one starts with its author's name. Tools about "
+            f'"my" collection, copies or balance return {speaker}\'s own data, so never present what '
+            f"was said about someone else's collection as {speaker}'s — look it up instead."
+        )
+
     return "\n\n".join(parts)
 
 
-async def _send_reply(sender, text: str, attachment_path):
-    # pagify() (not a hand-rolled fixed-size slicer) breaks on line boundaries where possible
-    # and, critically, escapes mass mentions by default — the AI's reply is free-form generated
-    # text, and the bot sets no restrictive allowed_mentions default, so an unescaped "@everyone"
-    # in a reply would actually ping the server. pagify() yields nothing for empty/whitespace-only
-    # text (it strips before checking), so fall back to a placeholder rather than silently
-    # sending nothing.
+async def _send_reply(send: Callable[..., Awaitable], text: str, attachment_path: Path | None = None):
+    # pagify() (not a hand-rolled fixed-size slicer) breaks on line boundaries where possible, and
+    # still escapes mass mentions as a second line of defence behind NO_PINGS. It yields nothing for
+    # empty/whitespace-only text (it strips before checking), so fall back to a placeholder rather
+    # than silently sending nothing.
     chunks = list(pagify(text)) or ["(empty response)"]
     file = discord.File(attachment_path) if attachment_path and attachment_path.exists() else None
     for i, chunk in enumerate(chunks):
         kwargs = {"file": file} if file and i == len(chunks) - 1 else {}
-        await sender(chunk, **kwargs)
+        await send(chunk, allowed_mentions=NO_PINGS, **kwargs)
 
 
 def _friendly_error(exc: Exception) -> str:
-    # 429 = rate limit / daily quota exhausted (common on a shared free-tier key across servers)
-    if getattr(exc, "code", None) == 429:
+    """
+    What to tell the person, judged from every model that was tried, not just the last one.
+
+    A refused key wins: nothing works until the owner fixes it, so retrying is pointless and they
+    should know who can fix it. Otherwise any quota error means "busy, try later" — a chain that
+    ended on, say, a stale fallback ID would read as a mysterious failure when the real cause was
+    the primary being out of quota.
+    """
+    errors = [e for _, e in getattr(exc, "failures", None) or [("", exc)]]
+    if any(is_key_error(e) for e in errors):
+        return "I can't think right now — my API key isn't being accepted. Let the bot owner know!"
+    if any(getattr(e, "code", None) == 429 for e in errors):
         return "I've hit my usage limit for the moment — give me a little while and try again!"
     return "Something went wrong on my end trying to think of a reply. Try again in a bit?"
 
@@ -123,20 +197,39 @@ class AIChat(commands.Cog):
         # Quota protection, both configured live from the settings row on each use.
         self.cooldown = UserCooldown()
         self.budget = DailyBudget()
+        # People with a turn waiting in the queue or being answered. The cooldown alone spaces out
+        # *arrivals*; when a turn takes longer than the cooldown, one person could still stack
+        # several turns in the queue that everyone else then waits behind.
+        self._active: set[int] = set()
 
     def cog_unload(self):
         self.queue.stop()
 
-    def _cooldown_retry_after(self, config: AIChatSettings, user_id: int) -> float:
+    def _admit(self, config: AIChatSettings, user_id: int) -> str | None:
         """
-        Seconds this person must still wait, 0.0 if they may talk.
+        Claim a turn for this person, or say why not. None means admitted.
 
-        Both entry points share one bucket per person. Keeping them separate — as they were, with
-        /chat on a hardcoded decorator — means raising one limit just moves the traffic to the
-        other, and the decorator couldn't read the setting anyway.
+        Checking and claiming happen in one synchronous step — no await in between — so two
+        messages from the same person arriving together can't both pass. Every admitted turn must
+        end with _release(), in a finally.
+
+        Both entry points share one cooldown bucket per person. Keeping them separate — as they
+        were, with /chat on a hardcoded decorator — means raising one limit just moves the traffic
+        to the other, and the decorator couldn't read the setting anyway.
         """
         self.cooldown.seconds = config.user_cooldown_seconds
-        return self.cooldown.retry_after(user_id)
+        retry_after = self.cooldown.retry_after(user_id)
+        if retry_after > 0:
+            # Rounded up, so "1s" never means "actually still 0.4s away, try again".
+            return f"Give me a moment to catch up — try again in {math.ceil(retry_after)}s."
+        if user_id in self._active:
+            return "I'm still working on your last message — give me a moment!"
+        self.cooldown.stamp(user_id)
+        self._active.add(user_id)
+        return None
+
+    def _release(self, user_id: int):
+        self._active.discard(user_id)
 
     async def _get_settings(self) -> AIChatSettings | None:
         config = await AIChatSettings.objects.afirst()
@@ -144,35 +237,18 @@ class AIChat(commands.Cog):
             return None
         return config
 
-    async def _generate(self, config: AIChatSettings, history: list[types.Content], discord_id: int):
-        self.queue.set_rate(config.requests_per_minute)
-        system_prompt = _build_system_prompt(config.personality)
-        return await self.queue.submit(
-            lambda: run_chat(
-                api_key=config.api_key,
-                models=config.model_chain,
-                system_prompt=system_prompt,
-                history=history,
-                discord_id=discord_id,
-                allow_stats=config.allow_stats_lookup,
-                allow_artwork=config.allow_artwork,
-                allow_events=config.allow_special_events,
-                allow_web_search=config.allow_web_search,
-                limiters=self.queue.limiters,
-                on_request=self.budget.record,
-                # Read once per turn from the budget's cache, which the pre-flight check has just
-                # refreshed from the database — so this survives a restart and costs no extra query.
-                exhausted_models=self.budget.exhausted_models,
-                on_daily_exhausted=self.budget.mark_exhausted,
-            )
-        )
-
-    async def _build_history(self, channel_id: int, max_history: int) -> list[types.Content]:
+    async def _build_history(self, channel_id: int, limit: int) -> list[types.Content]:
+        """The latest `limit` stored messages of this channel, oldest first."""
+        if limit <= 0:
+            return []
         rows = [
             row
-            async for row in ChatMessage.objects.filter(channel_id=channel_id).order_by("-created_at")[:max_history]
+            async for row in ChatMessage.objects.filter(channel_id=channel_id).order_by("-created_at", "-pk")[:limit]
         ]
         rows.reverse()
+        # A window that starts mid-exchange opens on a reply to a question that's no longer there.
+        while rows and rows[0].role == ChatMessage.Role.ASSISTANT:
+            rows.pop(0)
         history: list[types.Content] = []
         for row in rows:
             part = types.Part.from_text(text=row.content)
@@ -182,66 +258,104 @@ class AIChat(commands.Cog):
                 history.append(types.UserContent(parts=[part]))
         return history
 
-    async def _remember(self, channel_id: int, author_id: int | None, role: str, content: str):
-        await ChatMessage.objects.acreate(channel_id=channel_id, author_id=author_id, role=role, content=content)
+    async def _save_exchange(self, turn: _Turn, reply: str):
+        # One insert for both rows, the question first, so they share a timestamp order and the
+        # (created_at, pk) ordering keeps the pair together.
+        await ChatMessage.objects.abulk_create(
+            [
+                ChatMessage(
+                    channel_id=turn.channel_id, author_id=turn.author_id, role=ChatMessage.Role.USER,
+                    content=turn.history_line,
+                ),
+                ChatMessage(channel_id=turn.channel_id, author_id=None, role=ChatMessage.Role.ASSISTANT, content=reply),
+            ]
+        )
 
     async def _trim_history(self, channel_id: int, max_history: int):
         keep_ids = [
             pk
             async for pk in ChatMessage.objects.filter(channel_id=channel_id)
-            .order_by("-created_at")
+            .order_by("-created_at", "-pk")
             .values_list("pk", flat=True)[:max_history]
         ]
         if keep_ids:
             await ChatMessage.objects.filter(channel_id=channel_id).exclude(pk__in=keep_ids).adelete()
 
-    async def _respond(
+    async def _run_turn(self, config: AIChatSettings, turn: _Turn) -> tuple[str, Path | None]:
+        """
+        One whole turn, run as a single queue job.
+
+        Everything that depends on what came before happens here, in the queue's single worker,
+        rather than when the message arrived:
+        - The budget is checked when the turn actually starts. Checked at arrival, every message
+          queued behind the last affordable turn passed the check, and all of them then ran.
+        - History is read now, so it includes every turn that finished while this one waited, in
+          order. Read at arrival, two turns in one channel each saw the other's question but not its
+          answer, and saved their rows in whatever order they finished.
+        - The question is stored together with its answer, and only once there is one. Stored at
+          arrival, every failed turn left an unanswered question that was replayed as context on
+          every later turn — and was never trimmed, since trimming only ran after a success.
+        """
+        self.queue.set_rate(config.requests_per_minute)
+        await self.budget.check(config.daily_request_budget)
+        chain = config.model_chain
+        if self.budget.chain_spent(chain):
+            raise ChainExhaustedError("every model in the chain has spent its daily quota")
+
+        # The current message is added in memory below, so read one fewer from the database. At
+        # least the message itself is always sent, whatever max_history says.
+        max_history = max(config.max_history, 1)
+        history = await self._build_history(turn.channel_id, max_history - 1)
+        history.append(types.UserContent(parts=[types.Part.from_text(text=turn.history_line)]))
+
+        reply, attachment_path = await run_chat(
+            api_key=config.api_key,
+            models=chain,
+            system_prompt=_build_system_prompt(config.personality, speaker=turn.author_name),
+            history=history,
+            discord_id=turn.author_id,
+            allow_stats=config.allow_stats_lookup,
+            allow_artwork=config.allow_artwork,
+            allow_events=config.allow_special_events,
+            allow_web_search=config.allow_web_search,
+            limiters=self.queue.limiters,
+            on_request=self.budget.record,
+            # Read once per turn from the budget's cache, which check() has just refreshed from the
+            # database — so this survives a restart and costs no extra query.
+            exhausted_models=self.budget.exhausted_models,
+            on_daily_exhausted=self.budget.mark_exhausted,
+            on_daily_recovered=self.budget.mark_recovered,
+        )
+
+        # The "tangled up" line is an apology, not an answer; keeping it would only teach the model
+        # to repeat it. The question goes too, so retrying doesn't send it twice.
+        if reply != FALLBACK_REPLY:
+            await self._save_exchange(turn, reply)
+            await self._trim_history(turn.channel_id, max_history)
+        return reply, attachment_path
+
+    async def _converse(
         self,
-        channel: discord.abc.Messageable,
-        channel_id: int,
-        author: discord.abc.User,
-        text: str,
-        is_dm: bool = False,
+        config: AIChatSettings,
+        turn: _Turn,
+        send: Callable[..., Awaitable],
+        typing: Callable[[], contextlib.AbstractAsyncContextManager],
     ):
-        config = await self._get_settings()
-        if not config:
-            return
-
-        # The channel whitelist only restricts server channels; DMs are always allowed (the user
-        # explicitly chose to message the bot directly).
-        if not is_dm and config.allowed_channels and channel_id not in config.allowed_channels:
-            return
-
-        if not text.strip():
-            return
-
-        # Both refusals below happen *before* the message is written to history: an unanswered
-        # user turn left in the log would be replayed as context on the next real reply, and once
-        # the daily budget is spent that would otherwise happen to every message for hours.
+        """Queue an admitted turn, wait for it, and send whatever came of it."""
         try:
-            await self.budget.check(config.daily_request_budget)
+            async with typing():
+                reply, attachment_path = await self.queue.submit(lambda: self._run_turn(config, turn))
         except BudgetExhaustedError:
-            await channel.send(BUDGET_SPENT_REPLY)
+            await _send_reply(send, BUDGET_SPENT_REPLY)
             return
-
-        await self._remember(channel_id, author.id, ChatMessage.Role.USER, f"{author.display_name}: {text}")
-        history = await self._build_history(channel_id, config.max_history)
-
-        try:
-            async with channel.typing():
-                reply, attachment_path = await self._generate(config, history, author.id)
         except QueueFullError as e:
-            await channel.send(str(e))
+            await _send_reply(send, str(e))
             return
         except Exception as e:
             log.error(f"Gemini chat request failed: {e}")
-            await channel.send(_friendly_error(e))
+            await _send_reply(send, _friendly_error(e))
             return
-
-        await self._remember(channel_id, None, ChatMessage.Role.ASSISTANT, reply)
-        await self._trim_history(channel_id, config.max_history)
-
-        await _send_reply(channel.send, reply, attachment_path)
+        await _send_reply(send, reply, attachment_path)
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
@@ -249,27 +363,32 @@ class AIChat(commands.Cog):
             return
 
         is_dm = message.guild is None
-        is_mentioned = self.bot.user in message.mentions
-
-        if not is_dm and not is_mentioned:
+        if not is_dm and self.bot.user not in message.mentions:
             return
 
-        content = message.content
-        for pattern in (f"<@{self.bot.user.id}>", f"<@!{self.bot.user.id}>"):
-            content = content.replace(pattern, "")
-        content = content.strip()
-
-        if not content:
+        users = {u.id: u.display_name for u in message.mentions}
+        roles = {r.id: r.name for r in message.role_mentions}
+        channels = {c.id: getattr(c, "name", None) for c in message.channel_mentions}
+        text = _readable(
+            message.content,
+            bot_id=self.bot.user.id,
+            user_name=users.get,
+            role_name=roles.get,
+            channel_name=channels.get,
+        )
+        if not text:
             return
 
-        # /chat has always had a per-user cooldown; this path had none, which made mentioning the
-        # bot the cheapest way to burn a shared free-tier key. The settings row is read before the
-        # cooldown is applied so the owner can retune or disable it without a restart, but it is
-        # the only query a throttled message costs — everything past here is skipped.
         config = await self._get_settings()
         if not config:
             return
-        if self._cooldown_retry_after(config, message.author.id) > 0:
+        # The channel whitelist only restricts server channels; DMs are always allowed (the user
+        # explicitly chose to message the bot directly). Checked before the cooldown: a message the
+        # bot ignores must neither get a reaction nor use up the person's cooldown.
+        if not is_dm and config.allowed_channels and message.channel.id not in config.allowed_channels:
+            return
+
+        if self._admit(config, message.author.id) is not None:
             try:
                 await message.add_reaction(COOLDOWN_REACTION)
             except discord.HTTPException:
@@ -277,15 +396,18 @@ class AIChat(commands.Cog):
                 # failing to signal it is not worth a log line on every rate-limited message.
                 pass
             return
-        self.cooldown.stamp(message.author.id)
 
-        await self._respond(message.channel, message.channel.id, message.author, content, is_dm=is_dm)
+        turn = _Turn(message.channel.id, message.author.id, message.author.display_name, text)
+        try:
+            await self._converse(config, turn, message.channel.send, message.channel.typing)
+        finally:
+            self._release(message.author.id)
 
     @app_commands.command(name="chat")
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     # No @app_commands.checks.cooldown here on purpose: a decorator's interval is fixed at import
     # time, so it could neither honour user_cooldown_seconds nor share a bucket with the mention
-    # path — and a per-path cooldown just relocates the spam. See _cooldown_retry_after.
+    # path — and a per-path cooldown just relocates the spam. See _admit.
     async def chat(self, interaction: discord.Interaction, message: str):
         """
         Chat with the bot directly, without needing to mention it.
@@ -295,53 +417,52 @@ class AIChat(commands.Cog):
         message: str
             What do you want to say?
         """
-        await interaction.response.defer(thinking=True)
+        # Every refusal is answered before deferring. After a public defer, Discord turns the first
+        # followup into an edit of the "thinking…" message and ignores its ephemeral flag, so
+        # refusals sent that way were posted for the whole channel to see.
+        async def refuse(text: str):
+            await interaction.response.send_message(text, ephemeral=True)
+
         config = await self._get_settings()
         if not config:
-            await interaction.followup.send("Chat isn't set up on this server yet.", ephemeral=True)
+            await refuse("Chat isn't set up on this server yet.")
             return
 
-        channel_id = interaction.channel_id
-        is_dm = interaction.guild is None
-        if not is_dm and config.allowed_channels and channel_id not in config.allowed_channels:
-            await interaction.followup.send("I can't chat in this channel.", ephemeral=True)
+        # guild_id, not guild: when the bot isn't in the server where the command was used,
+        # `guild` is None there too, and that must not count as a DM that skips the whitelist.
+        is_dm = interaction.guild_id is None
+        if not is_dm and config.allowed_channels and interaction.channel_id not in config.allowed_channels:
+            await refuse("I can't chat in this channel.")
             return
 
-        retry_after = self._cooldown_retry_after(config, interaction.user.id)
-        if retry_after > 0:
-            await interaction.followup.send(
-                # Rounded up, so "1s" never means "actually still 0.4s away, try again".
-                f"Give me a moment to catch up — try again in {math.ceil(retry_after)}s.",
-                ephemeral=True,
-            )
-            return
-        self.cooldown.stamp(interaction.user.id)
+        guild = interaction.guild
 
-        try:
-            await self.budget.check(config.daily_request_budget)
-        except BudgetExhaustedError:
-            await interaction.followup.send(BUDGET_SPENT_REPLY)
-            return
+        def user_name(user_id: int) -> str | None:
+            user = (guild.get_member(user_id) if guild else None) or self.bot.get_user(user_id)
+            return user.display_name if user else None
 
-        await self._remember(
-            channel_id, interaction.user.id, ChatMessage.Role.USER, f"{interaction.user.display_name}: {message}"
+        text = _readable(
+            message,
+            bot_id=self.bot.user.id if self.bot.user else 0,
+            user_name=user_name,
+            role_name=lambda i: getattr(guild.get_role(i) if guild else None, "name", None),
+            channel_name=lambda i: getattr(guild.get_channel(i) if guild else None, "name", None),
         )
-        history = await self._build_history(channel_id, config.max_history)
+        if not text:
+            await refuse("Say something and I'll answer!")
+            return
 
+        refusal = self._admit(config, interaction.user.id)
+        if refusal is not None:
+            await refuse(refusal)
+            return
+
+        turn = _Turn(interaction.channel_id, interaction.user.id, interaction.user.display_name, text)
         try:
-            reply, attachment_path = await self._generate(config, history, interaction.user.id)
-        except QueueFullError as e:
-            await interaction.followup.send(str(e))
-            return
-        except Exception as e:
-            log.error(f"Gemini chat request failed: {e}")
-            await interaction.followup.send(_friendly_error(e))
-            return
-
-        await self._remember(channel_id, None, ChatMessage.Role.ASSISTANT, reply)
-        await self._trim_history(channel_id, config.max_history)
-
-        await _send_reply(interaction.followup.send, reply, attachment_path)
+            await interaction.response.defer(thinking=True)
+            await self._converse(config, turn, interaction.followup.send, contextlib.nullcontext)
+        finally:
+            self._release(interaction.user.id)
 
     @app_commands.command(name="forget")
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)

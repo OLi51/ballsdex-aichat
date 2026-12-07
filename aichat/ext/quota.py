@@ -1,5 +1,6 @@
 """
-Quota protection: a per-user cooldown on the free-text path, and a per-day API request budget.
+Quota protection: a per-user cooldown shared by every way of talking to the bot, and a per-day API
+request budget.
 
 Both exist because the rate limiter only shapes *bursts*. It paces requests to a safe rate but
 never says no, so a busy day still walks straight into the daily quota and the bot then fails on
@@ -13,7 +14,7 @@ import logging
 import time
 
 from asgiref.sync import sync_to_async
-from django.db.models import F, Sum
+from django.db.models import F
 
 from ..models import DailyUsage
 
@@ -39,6 +40,23 @@ def quota_day() -> datetime.date:
 
 class BudgetExhaustedError(Exception):
     """Raised when the configured daily API request budget is used up."""
+
+
+class ChainExhaustedError(BudgetExhaustedError):
+    """
+    Raised when every model in the chain has reported its daily quota spent.
+
+    A subclass of BudgetExhaustedError because, to the person talking, it is the same situation and
+    gets the same "back tomorrow" reply — the only difference is whose limit ran out.
+    """
+
+
+# When every model in the chain is flagged as daily-exhausted, turns are refused without a request,
+# except one turn per this interval, which runs the chain normally. The flags come from single API
+# responses and can go stale before Pacific midnight — most plausibly because the owner raised the
+# quota (e.g. enabled billing) — and a turn that never runs can never find out. One probe per half
+# hour costs at most a few dozen requests a day, all of them against models that are refusing anyway.
+CHAIN_PROBE_INTERVAL = 30 * 60
 
 
 def is_daily_quota_error(exc: Exception) -> bool:
@@ -74,10 +92,9 @@ def is_daily_quota_error(exc: Exception) -> bool:
 
 class UserCooldown:
     """
-    Per-user minimum interval, for the mention/DM path.
+    Per-user minimum interval, one bucket per person shared by mentions, DMs and `/chat`.
 
-    `/chat` has carried `@app_commands.checks.cooldown(1, 5)` since the beginning, but `on_message`
-    had nothing — so the cheapest way to burn the key was the one that needed no command at all.
+    Separate limits per entry point would only move the traffic to whichever path is looser.
     In-memory on purpose: a cooldown is about the next few seconds, and losing it on restart costs
     one free request, whereas persisting it would mean a DB round trip on every message the bot
     sees.
@@ -122,10 +139,11 @@ class DailyBudget:
     a restart — an in-memory counter would reset to zero on every `docker compose up`, which is
     exactly when someone restarting to "fix" a quota problem would clear their own guard rail.
 
-    The turn-start check is one aggregate query; the per-request check is served from the cached
-    total, so the hot path stays free. A turn already in flight is allowed to finish, so the budget
-    can overshoot by at most MAX_TOOL_ROUNDS - 1 requests. That's deliberate: cutting a turn off
-    halfway would spend the quota and produce nothing.
+    The check is one aggregate query, made when a turn actually starts running — inside the queue,
+    not when the message arrives — so turns that were waiting behind a spent budget are refused
+    instead of all running on a stale "not yet". Turns run one at a time, so only the turn already
+    running can take the count past the limit, by at most its own requests. That's deliberate:
+    cutting a turn off halfway would spend the quota and produce nothing.
     """
 
     def __init__(self):
@@ -133,6 +151,8 @@ class DailyBudget:
         self._count = 0
         self._exhausted: set[str] = set()
         self._lock = asyncio.Lock()
+        # -inf, so the first time the whole chain is found flagged after a restart, a probe runs.
+        self._last_probe = float("-inf")
 
     @property
     def spent(self) -> int:
@@ -162,12 +182,42 @@ class DailyBudget:
         day = quota_day()
         async with self._lock:
             self._exhausted.add(model)
+            # The request that just got refused is as good as a probe. Without this, the turn
+            # right after the last model is flagged would run the whole chain again.
+            self._last_probe = time.monotonic()
         try:
-            await sync_to_async(_set_exhausted)(day, model)
+            await sync_to_async(_set_exhausted)(day, model, True)
         except Exception as e:
             log.warning(f"Could not flag {model} as daily-exhausted: {e}")
         else:
             log.info(f"{model} has spent its daily quota; deprioritising it until Pacific midnight")
+
+    async def mark_recovered(self, model: str):
+        """A model flagged as daily-exhausted answered after all; go back to its normal place."""
+        day = quota_day()
+        async with self._lock:
+            self._exhausted.discard(model)
+        try:
+            await sync_to_async(_set_exhausted)(day, model, False)
+        except Exception as e:
+            log.warning(f"Could not clear the daily-exhausted flag on {model}: {e}")
+        else:
+            log.info(f"{model} is answering again; its daily-exhausted flag is cleared")
+
+    def chain_spent(self, chain: list[str]) -> bool:
+        """
+        True if every model in `chain` is flagged daily-exhausted and no probe is due.
+
+        Call right after check(), which loads the flags. Returning False while every model is
+        flagged means "probe now": the interval restarts, and the turn runs the chain as usual.
+        """
+        if not chain or not self._exhausted.issuperset(chain):
+            return False
+        now = time.monotonic()
+        if now - self._last_probe >= CHAIN_PROBE_INTERVAL:
+            self._last_probe = now
+            return False
+        return True
 
     async def check(self, limit: int):
         """
@@ -210,5 +260,5 @@ def _increment(day: datetime.date, model: str):
     DailyUsage.objects.filter(pk=obj.pk).update(requests=F("requests") + 1)
 
 
-def _set_exhausted(day: datetime.date, model: str):
-    DailyUsage.objects.update_or_create(date=day, model=model, defaults={"exhausted": True})
+def _set_exhausted(day: datetime.date, model: str, exhausted: bool):
+    DailyUsage.objects.update_or_create(date=day, model=model, defaults={"exhausted": exhausted})

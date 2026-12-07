@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from django.db.models import Count, Max, Q
+from django.db.models.functions import Length
 from django.utils import timezone
 from google.genai import types
 
@@ -27,6 +28,43 @@ class ToolContext:
     discord_id: int
     allowed: set[str] = field(default_factory=set)
     pending_attachment: Path | None = None
+
+
+def _name_matches(name: str, prefix: str = "") -> Q:
+    """
+    Collectibles whose full name OR short name contains `name`.
+
+    The tools show a collectible by its short name when it has one, so the model naturally asks
+    the next tool about it by that name. Matching only the full name made those follow-ups find
+    nothing (ask about "USA", search "United States of America").
+    """
+    return Q(**{f"{prefix}country__icontains": name}) | Q(**{f"{prefix}short_name__icontains": name})
+
+
+async def _find_ball(name: str) -> Ball | None:
+    """
+    The released collectible `name` most plausibly means: an exact name, then a name that starts
+    with it, then one that contains it — the shortest first within each.
+
+    A bare "contains, first row" picked by database order, so "India" could answer with "British
+    India" simply because it was created first.
+    """
+    name = (name or "").strip()
+    if not name:
+        return None
+    # enabled_objects only: never leak stats or artwork for disabled / unreleased collectibles.
+    released = Ball.enabled_objects.all()
+    exact = await released.filter(Q(country__iexact=name) | Q(short_name__iexact=name)).order_by("pk").afirst()
+    if exact:
+        return exact
+    for matches in (
+        Q(country__istartswith=name) | Q(short_name__istartswith=name),
+        _name_matches(name),
+    ):
+        ball = await released.filter(matches).order_by(Length("country"), "pk").afirst()
+        if ball:
+            return ball
+    return None
 
 
 # Which axis the model wants the collection ranked by. Remember `Ball.rarity` is a spawn
@@ -63,6 +101,7 @@ async def get_my_collection(
             "completion_percent": 0.0,
             "specials_owned": 0,
             "favorites_owned": 0,
+            "matching_species": 0,
             "sorted_by": sort_by,
             "results": [],
             "collectible_name": settings.plural_collectible_name,
@@ -72,9 +111,10 @@ async def get_my_collection(
     limit = max(1, min(limit, MAX_COLLECTION_ROWS))
 
     # The default manager already excludes soft-deleted rows, so no explicit `deleted` filter.
-    owned = BallInstance.objects.filter(player=player)
+    everything = BallInstance.objects.filter(player=player)
+    owned = everything
     if name:
-        owned = owned.filter(ball__country__icontains=name)
+        owned = owned.filter(_name_matches(name, "ball__"))
     if specials_only:
         owned = owned.filter(special__isnull=False)
     if favorites_only:
@@ -93,13 +133,19 @@ async def get_my_collection(
         .annotate(count=Count("id"), latest_catch=Max("catch_date"))
         .order_by(order)
     )
-    unique_species = await grouped.acount()
+    matching_species = await grouped.acount()
     rows = [row async for row in grouped[:limit]]
 
-    total = await owned.acount()
+    # The totals describe the whole collection, whatever the list below was filtered or sorted by:
+    # they used to be computed from the filtered set, so "completion" changed with sort_by and a
+    # name filter reported the completion of that name. Completion counts released kinds only, on
+    # both sides of the fraction — a retired kind the player still owns can't push it past 100%.
+    released = Ball.enabled_objects.values("pk")
+    total = await everything.acount()
+    unique_species = await everything.filter(ball_id__in=released).values("ball_id").distinct().acount()
     species_available = await Ball.enabled_objects.acount()
-    specials_owned = await BallInstance.objects.filter(player=player, special__isnull=False).acount()
-    favorites_owned = await BallInstance.objects.filter(player=player, favorite=True).acount()
+    specials_owned = await everything.filter(special__isnull=False).acount()
+    favorites_owned = await everything.filter(favorite=True).acount()
 
     return {
         "total_owned": total,
@@ -108,6 +154,8 @@ async def get_my_collection(
         "completion_percent": round(unique_species / species_available * 100, 1) if species_available else 0.0,
         "specials_owned": specials_owned,
         "favorites_owned": favorites_owned,
+        # How many kinds match the filters, so the model knows whether `results` is all of them.
+        "matching_species": matching_species,
         "sorted_by": sort_by if sort_by in COLLECTION_SORTS else "count",
         "results": [
             {
@@ -161,7 +209,7 @@ async def get_my_instances(
 
     query = BallInstance.objects.with_stats().filter(player=player)
     if name:
-        query = query.filter(ball__country__icontains=name)
+        query = query.filter(_name_matches(name, "ball__"))
     if specials_only:
         query = query.filter(special__isnull=False)
     if favorites_only:
@@ -268,8 +316,7 @@ async def list_special_events() -> dict:
 
 
 async def get_ball_info(name: str) -> dict:
-    # enabled_objects only: never leak stats for disabled / unreleased / admin-only collectibles.
-    ball = await Ball.enabled_objects.filter(country__icontains=name).afirst()
+    ball = await _find_ball(name)
     if not ball:
         return {"found": False}
     return {
@@ -289,7 +336,7 @@ async def search_collectibles(name: str | None = None, limit: int = 15) -> dict:
     # enabled_objects only, same leak protection as get_ball_info.
     query = Ball.enabled_objects.all()
     if name:
-        query = query.filter(country__icontains=name)
+        query = query.filter(_name_matches(name))
     limit = max(1, min(limit, 25))
     results = [
         {"name": ball.country, "rarity": ball.rarity, "capacity_name": ball.capacity_name}
@@ -299,8 +346,7 @@ async def search_collectibles(name: str | None = None, limit: int = 15) -> dict:
 
 
 async def get_ball_image(ctx: ToolContext, name: str) -> dict:
-    # enabled_objects only: never surface artwork for disabled / unreleased collectibles.
-    ball = await Ball.enabled_objects.filter(country__icontains=name).afirst()
+    ball = await _find_ball(name)
     if not ball or not ball.collection_card:
         return {"found": False}
     ctx.pending_attachment = Path(ball.collection_card.path)
@@ -312,8 +358,8 @@ async def get_ball_image(ctx: ToolContext, name: str) -> dict:
 _DECL_COLLECTION = types.FunctionDeclaration(
     name="get_my_collection",
     description="Get a summary of the CURRENT SPEAKER's own collection. Always returns overall totals "
-    "(how many they own, how many distinct kinds, and completion against everything available), plus a "
-    "ranked list of what they own — each entry including how many copies, its rarity, attack and health, "
+    "(how many they own, how many distinct kinds, and completion against everything available — never "
+    "affected by the filters below), plus a ranked list of what they own — each entry including how many copies, its rarity, attack and health, "
     "and when they last caught one. Choose `sort_by` to match what was actually asked: their rarest, "
     "their most/least numerous, their strongest, or their most recent catches. Cannot be used to look at "
     "anyone else's collection.",
@@ -334,15 +380,15 @@ _DECL_COLLECTION = types.FunctionDeclaration(
             },
             "name": {
                 "type": "string",
-                "description": "Optional: only include collectibles whose name contains this text.",
+                "description": "Optional: only list collectibles whose name contains this text.",
             },
             "specials_only": {
                 "type": "boolean",
-                "description": "Optional: only count copies that have a special/event background.",
+                "description": "Optional: only include copies that have a special/event background.",
             },
             "favorites_only": {
                 "type": "boolean",
-                "description": "Optional: only count copies the user marked as favorite.",
+                "description": "Optional: only include copies the user marked as favorite.",
             },
         },
     },

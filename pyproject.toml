@@ -1,6 +1,8 @@
 [project]
-name = "ballsdex-aichat"
-version = "1.5.0"
+# Must match the importable package: the Ballsdex package index builds its install snippet's
+# `path = "..."` from this name. The repository stays ballsdex-aichat.
+name = "aichat"
+version = "1.5.1"
 
 description = "A Gemini-powered AI chat companion for Ballsdex — mention or DM the bot to talk, with live access to the player's collection."
 license = "MIT"
@@ -31,3 +33,10 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["aichat"]
+
+# Tests run against stubbed Ballsdex core; see tests/conftest.py. Not needed to run the bot.
+[dependency-groups]
+dev = ["pytest>=8", "django>=5.1", "discord.py>=2.4"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

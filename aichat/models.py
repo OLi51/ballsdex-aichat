@@ -1,4 +1,4 @@
-from django.core.validators import RegexValidator
+from django.core.validators import MinValueValidator, RegexValidator
 from django.db import models
 from django.utils.functional import cached_property
 
@@ -53,9 +53,11 @@ class AIChatSettings(models.Model):
     )
     max_history = models.PositiveIntegerField(
         default=12,
-        help_text="How many past messages to send as context per reply (only counts actual bot "
-        "conversations, so 12 ≈ 6 back-and-forth exchanges). Higher means better memory but more tokens "
-        "per reply — the main cost lever if you move to a paid tier.",
+        validators=(MinValueValidator(1),),
+        help_text="How many messages to send as context per reply, counting the one being answered (only "
+        "counts actual bot conversations, so 12 ≈ 6 back-and-forth exchanges). Minimum 1: just the message "
+        "itself, no memory. Higher means better memory but more tokens per reply — the main cost lever if "
+        "you move to a paid tier.",
     )
     requests_per_minute = models.PositiveIntegerField(
         default=12,
@@ -72,8 +74,9 @@ class AIChatSettings(models.Model):
         "/chat, sharing one budget per person — otherwise raising one just pushes the spam to the other. "
         "This is about fairness, not quota: the rate limiter already stops the bot bursting past your "
         "per-minute quota, but without a cooldown one fast talker queues up requests everybody else then "
-        "waits behind. Mentions sent too soon get a ⏳ reaction, /chat gets a quiet ephemeral note; neither "
-        "costs an API request. Set to 0 to disable.",
+        "waits behind. Separately, each person can only have one message waiting for a reply at a time. "
+        "Mentions sent too soon get a ⏳ reaction, /chat gets a quiet ephemeral note; neither costs an API "
+        "request. Set to 0 to disable the cooldown.",
     )
     daily_request_budget = models.PositiveIntegerField(
         default=0,

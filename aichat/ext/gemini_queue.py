@@ -116,6 +116,9 @@ class GeminiQueue:
     across several bots/servers) is never hit with concurrent requests. Callers
     `await queue.submit(...)` and transparently wait their turn.
 
+    The cog runs the *whole* turn as the job — budget check, reading history, the API requests and
+    saving the exchange — so a turn always sees every turn that finished before it, in order.
+
     The queue provides ordering, concurrency of one, backpressure and a timeout. Per-minute
     pacing is NOT done here — it belongs to `self.limiters`, which the chat client acquires from
     before each individual API request (see RateLimiter and ModelLimiters for why).
@@ -181,7 +184,10 @@ class GeminiQueue:
                     job.future.cancel()
                 raise
             except Exception as e:
-                log.error(f"Queued Gemini request failed: {e}")
+                # Handed to the submitter, which decides what it means: a spent budget is raised
+                # from inside the job on purpose and is not an error, and real failures are logged
+                # where there's context to log them with. Logging here as well doubled every line.
+                log.debug(f"Queued job raised {e!r}")
                 if not job.future.done():
                     job.future.set_exception(e)
             finally:
