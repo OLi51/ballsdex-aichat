@@ -1,9 +1,13 @@
 """The collection and lookup tools, against stub Ballsdex models."""
 
-import pytest
-from bd_models.models import Ball, BallInstance, Player
+import datetime
 
-from aichat.ext.tools import ToolContext, build_tools, dispatch
+import pytest
+from bd_models.models import Ball, BallInstance, Player, Special
+from django.utils import timezone
+
+from aichat.ext.tokens import data_tokens
+from aichat.ext.tools import ToolContext, build_tools, dispatch, shrink_result
 
 SPEAKER = 42
 
@@ -84,3 +88,63 @@ async def test_lookups_never_reveal_disabled_kinds():
     ctx = await _world()
     assert await dispatch("get_ball_info", {"name": "Retired"}, ctx) == {"found": False}
     assert await dispatch("get_ball_info", {"name": "  "}, ctx) == {"found": False}
+
+
+# ---------------- 1.6.0: lean results and row limits ----------------
+
+
+async def test_copies_only_carry_the_fields_that_say_something():
+    ctx = await _world()
+    result = await dispatch("get_my_instances", {"name": "France"}, ctx)
+    plain, favorite = sorted(result["results"], key=lambda r: "favorite" in r)
+    assert set(plain) == {"id", "name", "attack", "health", "attack_bonus", "health_bonus", "rarity", "caught"}
+    assert favorite["favorite"] is True
+    # A date, not a 32-character timestamp: on Gemma every digit is a token.
+    assert len(plain["caught"]) == 10
+
+
+async def test_rarity_is_rounded():
+    ctx = await _world()
+    await Ball.objects.filter(country="France").aupdate(rarity=0.1 + 0.2)
+    assert (await dispatch("get_ball_info", {"name": "France"}, ctx))["rarity"] == 0.3
+
+
+async def test_events_list_the_live_ones_first_and_keep_finished_ones_short():
+    await Special.objects.all().adelete()
+    now = timezone.now()
+    day = datetime.timedelta(days=1)
+    await Special.objects.acreate(name="Old", catch_phrase="was fun", start_date=now - 9 * day, end_date=now - 8 * day)
+    await Special.objects.acreate(name="Live", catch_phrase="go go", start_date=now - 3 * day, end_date=now + day)
+    await Special.objects.acreate(name="Soon", catch_phrase="wait", start_date=now + 2 * day, end_date=None, tradeable=False)
+    ctx = ToolContext(discord_id=SPEAKER, allowed=build_tools(True, True, True)[1])
+    result = await dispatch("list_special_events", {}, ctx)
+    assert [e["name"] for e in result["events"]] == ["Live", "Soon", "Old"]
+    live, soon, old = result["events"]
+    assert live["catch_phrase"] == "go go" and "catch_phrase" not in old
+    assert "ends" not in soon and soon["tradeable"] is False
+    assert live["ends"].endswith(" UTC") and len(live["ends"]) == len("2026-12-07 22:47 UTC")
+
+
+def test_row_limits_follow_the_profile_and_tolerate_odd_numbers():
+    ctx = ToolContext(discord_id=SPEAKER, rows_default=10, rows_max=30)
+    assert [ctx.rows(v) for v in (None, 100, 0, "5", 25.0, "lots")] == [10, 30, 1, 5, 25, 10]
+
+
+async def test_lists_never_pass_the_row_limit():
+    ctx = await _world()
+    ctx.rows_default, ctx.rows_max = 1, 2
+    assert len((await dispatch("get_my_collection", {}, ctx))["results"]) == 1
+    assert len((await dispatch("get_my_collection", {"limit": 50}, ctx))["results"]) == 2
+    assert len((await dispatch("search_collectibles", {"limit": 50}, ctx))["results"]) == 2
+
+
+def test_a_result_too_big_keeps_its_first_rows_and_says_how_many_went():
+    rows = [{"name": f"Card {i}", "count": i} for i in range(200)]
+    result = {"matched": 200, "results": rows}
+    assert shrink_result(result, 100_000) is result
+    cut = shrink_result(result, 300)
+    assert 0 < len(cut["results"]) < 200 and cut["truncated"] == 200 - len(cut["results"])
+    assert cut["results"] == rows[: len(cut["results"])]
+    assert data_tokens(cut) <= 300
+    assert "error" in shrink_result(result, 5)
+    assert "error" in shrink_result({"text": "x" * 5_000}, 100)

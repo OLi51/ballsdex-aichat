@@ -1,5 +1,7 @@
 import logging
 from dataclasses import dataclass, field
+from datetime import timezone as dt_timezone
+from functools import lru_cache
 from pathlib import Path
 
 from django.db.models import Count, Max, Q
@@ -10,6 +12,8 @@ from google.genai import types
 from bd_models.models import Ball, BallInstance, Special
 from bd_models.models import Player as PlayerModel
 from settings.models import settings
+
+from .tokens import data_tokens
 
 log = logging.getLogger("ballsdex.packages.aichat")
 
@@ -28,6 +32,20 @@ class ToolContext:
     discord_id: int
     allowed: set[str] = field(default_factory=set)
     pending_attachment: Path | None = None
+    # How many rows a list tool returns when the model doesn't say, and the most it may ask for.
+    # Set from the profile: Gemma's small token caps need much shorter lists than Gemini's.
+    rows_default: int = 25
+    rows_max: int = 100
+
+    def rows(self, limit, default: int | None = None, cap: int | None = None) -> int:
+        """The model's `limit`, or the default, kept within 1 and the cap. Tolerates 25.0 and "25"."""
+        default = self.rows_default if default is None else default
+        cap = self.rows_max if cap is None else cap
+        try:
+            wanted = int(limit) if limit is not None else default
+        except (TypeError, ValueError):
+            wanted = default
+        return max(1, min(wanted, cap))
 
 
 def _name_matches(name: str, prefix: str = "") -> Q:
@@ -80,12 +98,31 @@ COLLECTION_SORTS = {
     "toughest": "-ball__health",
 }
 MAX_COLLECTION_ROWS = 100
+# search_collectibles lists the whole game, not the speaker's own: shorter lists suit it.
+SEARCH_ROWS = (15, 25)
+
+
+def _day(moment) -> str | None:
+    """A catch time as a date: 2026-12-07 costs 9 tokens on Gemma, a full timestamp 26."""
+    return moment.date().isoformat() if moment else None
+
+
+def _minute(moment) -> str | None:
+    """An event boundary to the minute, in UTC: whether it ends tonight matters, seconds don't."""
+    return moment.astimezone(dt_timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if moment else None
+
+
+def _rarity(value: float | None) -> float | None:
+    """Spawn weights are floats like 0.30000000000000004; three significant digits say the same."""
+    if value is None:
+        return None
+    return float(f"{value:.3g}")
 
 
 async def get_my_collection(
     ctx: ToolContext,
     sort_by: str = "count",
-    limit: int = 25,
+    limit: int | None = None,
     name: str | None = None,
     specials_only: bool = False,
     favorites_only: bool = False,
@@ -108,7 +145,7 @@ async def get_my_collection(
         }
 
     order = COLLECTION_SORTS.get(sort_by, "-count")
-    limit = max(1, min(limit, MAX_COLLECTION_ROWS))
+    limit = ctx.rows(limit)
 
     # The default manager already excludes soft-deleted rows, so no explicit `deleted` filter.
     everything = BallInstance.objects.filter(player=player)
@@ -161,10 +198,10 @@ async def get_my_collection(
             {
                 "name": row["ball__short_name"] or row["ball__country"],
                 "count": row["count"],
-                "rarity": row["ball__rarity"],
+                "rarity": _rarity(row["ball__rarity"]),
                 "attack": row["ball__attack"],
                 "health": row["ball__health"],
-                "last_caught": row["latest_catch"].isoformat() if row["latest_catch"] else None,
+                "last_caught": _day(row["latest_catch"]),
             }
             for row in rows
         ],
@@ -190,7 +227,7 @@ async def get_my_instances(
     ctx: ToolContext,
     name: str | None = None,
     sort_by: str = "recent",
-    limit: int = 25,
+    limit: int | None = None,
     specials_only: bool = False,
     favorites_only: bool = False,
 ) -> dict:
@@ -205,7 +242,7 @@ async def get_my_instances(
         return {"matched": 0, "sorted_by": sort_by, "results": [], "collectible_name": settings.plural_collectible_name}
 
     order = INSTANCE_SORTS.get(sort_by, "-catch_date")
-    limit = max(1, min(limit, MAX_COLLECTION_ROWS))
+    limit = ctx.rows(limit)
 
     query = BallInstance.objects.with_stats().filter(player=player)
     if name:
@@ -234,7 +271,6 @@ async def get_my_instances(
             "attack_bonus",
             "health_bonus",
             "special__name",
-            "special__emoji",
             "favorite",
             "tradeable",
             "catch_date",
@@ -244,26 +280,35 @@ async def get_my_instances(
     return {
         "matched": matched,
         "sorted_by": sort_by if sort_by in INSTANCE_SORTS else "recent",
-        "results": [
-            {
-                # Ballsdex shows instance IDs as uppercase hex, which is how players refer to them.
-                "id": f"{row['id']:0X}",
-                "name": row["ball__short_name"] or row["ball__country"],
-                "attack": row["attack"],
-                "health": row["health"],
-                "attack_bonus_percent": row["attack_bonus"],
-                "health_bonus_percent": row["health_bonus"],
-                "special": row["special__name"],
-                "special_emoji": row["special__emoji"],
-                "favorite": row["favorite"],
-                "tradeable": row["tradeable"],
-                "rarity": row["ball__rarity"],
-                "caught_at": row["catch_date"].isoformat() if row["catch_date"] else None,
-            }
-            for row in rows
-        ],
+        "results": [_instance_row(row) for row in rows],
         "collectible_name": settings.plural_collectible_name,
     }
+
+
+def _instance_row(row: dict) -> dict:
+    """
+    One copy, with only the fields that say something: a special, a favorite or an untradeable copy
+    is flagged, the ordinary case is left out. Each copy used to carry eight fields of nulls and
+    defaults; on a 100-row list that was a third of the tokens.
+    """
+    entry = {
+        # Ballsdex shows instance IDs as uppercase hex, which is how players refer to them.
+        "id": f"{row['id']:0X}",
+        "name": row["ball__short_name"] or row["ball__country"],
+        "attack": row["attack"],
+        "health": row["health"],
+        "attack_bonus": row["attack_bonus"],
+        "health_bonus": row["health_bonus"],
+        "rarity": _rarity(row["ball__rarity"]),
+        "caught": _day(row["catch_date"]),
+    }
+    if row["special__name"]:
+        entry["special"] = row["special__name"]
+    if row["favorite"]:
+        entry["favorite"] = True
+    if not row["tradeable"]:
+        entry["tradeable"] = False
+    return entry
 
 
 async def get_my_balance(ctx: ToolContext) -> dict:
@@ -293,25 +338,31 @@ async def list_special_events() -> dict:
     call, and can say when a past event ran instead of pretending it never existed.
 
     `active` uses the same window core uses to decide what can actually spawn
-    (countryball.py::get_random_special): a null start or end date means unbounded.
+    (countryball.py::get_random_special): a null start or end date means unbounded, and is left out.
     """
     now = timezone.now()
-    events = [
-        {
-            "name": ev["name"],
-            "emoji": ev["emoji"],
-            "catch_phrase": ev["catch_phrase"],
-            "tradeable": ev["tradeable"],
-            # Obtainable right now — the only field that matters for "what event is on?".
-            "active": (ev["start_date"] is None or ev["start_date"] <= now)
-            and (ev["end_date"] is None or ev["end_date"] >= now),
-            "starts_at": ev["start_date"].isoformat() if ev["start_date"] else None,
-            "ends_at": ev["end_date"].isoformat() if ev["end_date"] else None,
-        }
-        async for ev in Special.enabled_objects.values(
-            "name", "emoji", "catch_phrase", "tradeable", "start_date", "end_date"
-        ).order_by("-start_date")
-    ]
+    events = []
+    async for ev in Special.enabled_objects.values(
+        "name", "emoji", "catch_phrase", "tradeable", "start_date", "end_date"
+    ).order_by("-start_date"):
+        # Obtainable right now: the only field that matters for "what event is on?".
+        active = (ev["start_date"] is None or ev["start_date"] <= now) and (
+            ev["end_date"] is None or ev["end_date"] >= now
+        )
+        event = {"name": ev["name"], "emoji": ev["emoji"], "active": active}
+        if ev["start_date"]:
+            event["starts"] = _minute(ev["start_date"])
+        if ev["end_date"]:
+            event["ends"] = _minute(ev["end_date"])
+        # The catch phrase is flavour for an event someone can still catch; for a finished one it
+        # only costs tokens.
+        if active and ev["catch_phrase"]:
+            event["catch_phrase"] = ev["catch_phrase"]
+        if not ev["tradeable"]:
+            event["tradeable"] = False
+        events.append(event)
+    # Active ones first, so a list cut to fit a token cap loses the oldest finished events.
+    events.sort(key=lambda e: not e["active"])
     return {"count": len(events), "active_count": sum(e["active"] for e in events), "events": events}
 
 
@@ -319,30 +370,38 @@ async def get_ball_info(name: str) -> dict:
     ball = await _find_ball(name)
     if not ball:
         return {"found": False}
-    return {
+    info = {
         "found": True,
         "name": ball.country,
-        "rarity": ball.rarity,
+        "rarity": _rarity(ball.rarity),
         "health": ball.health,
         "attack": ball.attack,
-        "capacity_name": ball.capacity_name,
-        "capacity_description": ball.capacity_description,
-        "credits": ball.credits,
+        "ability": ball.capacity_name,
+        "ability_description": ball.capacity_description,
         "tradeable": ball.tradeable,
     }
+    if ball.credits:
+        info["credits"] = ball.credits
+    return info
 
 
-async def search_collectibles(name: str | None = None, limit: int = 15) -> dict:
+async def search_collectibles(ctx: ToolContext, name: str | None = None, limit: int | None = None) -> dict:
     # enabled_objects only, same leak protection as get_ball_info.
     query = Ball.enabled_objects.all()
     if name:
         query = query.filter(_name_matches(name))
-    limit = max(1, min(limit, 25))
+    default, cap = _search_rows(ctx.rows_default, ctx.rows_max)
+    limit = ctx.rows(limit, default, cap)
+    matched = await query.acount()
     results = [
-        {"name": ball.country, "rarity": ball.rarity, "capacity_name": ball.capacity_name}
-        async for ball in query.order_by("rarity")[:limit]
+        {"name": ball.country, "rarity": _rarity(ball.rarity), "ability": ball.capacity_name}
+        async for ball in query.order_by("rarity", "pk")[:limit]
     ]
-    return {"count": len(results), "results": results}
+    return {"count": len(results), "matched": matched, "results": results}
+
+
+def _search_rows(rows_default: int, rows_max: int) -> tuple[int, int]:
+    return min(SEARCH_ROWS[0], rows_default), min(SEARCH_ROWS[1], rows_max)
 
 
 async def get_ball_image(ctx: ToolContext, name: str) -> dict:
@@ -353,138 +412,116 @@ async def get_ball_image(ctx: ToolContext, name: str) -> dict:
     return {"found": True, "name": ball.country}
 
 
-# --- Tool declarations, defined individually so the set can be built per-request ---
+# --- Tool declarations, built per request: the row limits in them come from the profile ---
+#
+# Every request re-sends these, and Gemma counts them against a 16K-token minute, so they say what
+# the model needs to pick and call a tool and no more. The rules that matter most (whose data, what
+# `active` and `rarity` mean) stay.
 
-_DECL_COLLECTION = types.FunctionDeclaration(
-    name="get_my_collection",
-    description="Get a summary of the CURRENT SPEAKER's own collection. Always returns overall totals "
-    "(how many they own, how many distinct kinds, and completion against everything available — never "
-    "affected by the filters below), plus a ranked list of what they own — each entry including how many copies, its rarity, attack and health, "
-    "and when they last caught one. Choose `sort_by` to match what was actually asked: their rarest, "
-    "their most/least numerous, their strongest, or their most recent catches. Cannot be used to look at "
-    "anyone else's collection.",
-    parameters_json_schema={
-        "type": "object",
-        "properties": {
-            "sort_by": {
-                "type": "string",
-                "enum": sorted(COLLECTION_SORTS),
-                "description": "How to rank the results. 'count' = most copies owned (default), "
-                "'commonest'/'rarest' = by how often the collectible spawns, 'recent'/'oldest' = by when "
-                "they last caught one, 'strongest'/'toughest' = by attack/health.",
-            },
-            "limit": {
-                "type": "integer",
-                "description": f"How many entries to return, 1-{MAX_COLLECTION_ROWS}, default 25. Ask for "
-                "more when the user wants a broad list, fewer for a quick highlight.",
-            },
-            "name": {
-                "type": "string",
-                "description": "Optional: only list collectibles whose name contains this text.",
-            },
-            "specials_only": {
-                "type": "boolean",
-                "description": "Optional: only include copies that have a special/event background.",
-            },
-            "favorites_only": {
-                "type": "boolean",
-                "description": "Optional: only include copies the user marked as favorite.",
+
+@lru_cache(maxsize=8)
+def _decl_collection(rows_default: int, rows_max: int) -> types.FunctionDeclaration:
+    return types.FunctionDeclaration(
+        name="get_my_collection",
+        description="The speaker's own collection: totals (owned, kinds, completion; never affected by "
+        "the filters) and one row per kind they own, with copies, rarity, attack, health and last catch "
+        "date. rarity is a spawn weight: lower is rarer. Pick sort_by to fit the question. Only ever "
+        "the speaker's own.",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {
+                "sort_by": {
+                    "type": "string",
+                    "enum": sorted(COLLECTION_SORTS),
+                    "description": "count: most copies (default). rarest/commonest: by rarity. "
+                    "recent/oldest: by last catch. strongest/toughest: by attack/health.",
+                },
+                "limit": {"type": "integer", "description": f"Rows, 1-{rows_max}, default {rows_default}."},
+                "name": {"type": "string", "description": "Only kinds whose name contains this."},
+                "specials_only": {"type": "boolean", "description": "Only special/event copies."},
+                "favorites_only": {"type": "boolean", "description": "Only favorites."},
             },
         },
-    },
-)
+    )
 
-_DECL_INSTANCES = types.FunctionDeclaration(
-    name="get_my_instances",
-    description="List the CURRENT SPEAKER's INDIVIDUAL copies — one entry per specific collectible they "
-    "own, each with its own ID, its personal attack/health (including that copy's bonus roll), whether "
-    "it's a special or a favorite, and when it was caught. Use this instead of get_my_collection whenever "
-    "the question is about particular copies rather than totals — e.g. their best-rolled one, a specific "
-    "collectible's stats, their most recent catches, or their specials. Cannot see anyone else's.",
-    parameters_json_schema={
-        "type": "object",
-        "properties": {
-            "name": {
-                "type": "string",
-                "description": "Optional: only copies whose collectible name contains this text.",
-            },
-            "sort_by": {
-                "type": "string",
-                "enum": sorted(INSTANCE_SORTS),
-                "description": "How to rank. 'recent'/'oldest' by catch time (default recent), "
-                "'best_attack'/'best_health' for the strongest individual rolls, 'worst_attack'/"
-                "'worst_health' for the weakest, 'rarest' by how rarely the collectible spawns.",
-            },
-            "limit": {
-                "type": "integer",
-                "description": f"How many copies to return, 1-{MAX_COLLECTION_ROWS}, default 25.",
-            },
-            "specials_only": {
-                "type": "boolean",
-                "description": "Optional: only copies with a special/event background.",
-            },
-            "favorites_only": {
-                "type": "boolean",
-                "description": "Optional: only copies marked as favorite.",
+
+@lru_cache(maxsize=8)
+def _decl_instances(rows_default: int, rows_max: int) -> types.FunctionDeclaration:
+    return types.FunctionDeclaration(
+        name="get_my_instances",
+        description="The speaker's individual copies: one row per copy with its ID, its own attack and "
+        "health, bonus %, catch date, and special/favorite when set. Use it for particular copies (best "
+        "roll, a copy's stats, recent catches, specials); get_my_collection is for totals. Only ever "
+        "the speaker's own.",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Only copies whose name contains this."},
+                "sort_by": {
+                    "type": "string",
+                    "enum": sorted(INSTANCE_SORTS),
+                    "description": "recent (default)/oldest: by catch date. best_/worst_attack, "
+                    "best_/worst_health: by this copy's stats. rarest: by rarity.",
+                },
+                "limit": {"type": "integer", "description": f"Rows, 1-{rows_max}, default {rows_default}."},
+                "specials_only": {"type": "boolean", "description": "Only special/event copies."},
+                "favorites_only": {"type": "boolean", "description": "Only favorites."},
             },
         },
-    },
-)
+    )
+
 
 _DECL_BALANCE = types.FunctionDeclaration(
     name="get_my_balance",
-    description="Get how much in-game currency the CURRENT SPEAKER has. Use it whenever they ask about "
-    "their balance, how much they've got, or whether they can afford something. Cannot see anyone "
-    "else's balance.",
+    description="How much in-game currency the speaker has. Only ever the speaker's own.",
     parameters_json_schema={"type": "object", "properties": {}},
 )
 
 _DECL_EVENTS = types.FunctionDeclaration(
     name="list_special_events",
-    description="List this game's special events — the limited-time backgrounds collectibles can be "
-    "caught with. Returns every public event, each with an `active` flag saying whether it can be "
-    "caught RIGHT NOW, plus its name, emoji, catch phrase, whether those cards are tradeable, and its "
-    "start/end dates. Use it for 'what event is on?', 'is X still available?', or when the speaker asks "
-    "about a special. Only report an event as ongoing if `active` is true — the list includes finished "
-    "and not-yet-started events too. Refer to events by NAME; the emoji is decoration, not a substitute.",
+    description="Special events (limited-time backgrounds), past, current and future. Only those with "
+    "active=true can be caught now. Call events by name; the emoji is decoration.",
     parameters_json_schema={"type": "object", "properties": {}},
 )
 
 _DECL_BALL_INFO = types.FunctionDeclaration(
     name="get_ball_info",
-    description="Look up game stats (rarity, health, attack, special capacity) for a specific released "
-    "collectible by name.",
+    description="Stats of one released collectible: rarity (lower is rarer), attack, health, ability.",
     parameters_json_schema={
         "type": "object",
-        "properties": {"name": {"type": "string", "description": "Name of the collectible to look up"}},
+        "properties": {"name": {"type": "string", "description": "Its name."}},
         "required": ["name"],
     },
 )
 
-_DECL_SEARCH = types.FunctionDeclaration(
-    name="search_collectibles",
-    description="Search released collectibles by name fragment (or list some), returning name, rarity and "
-    "capacity for each. Useful for discovery questions like 'what fire-type ones exist'.",
-    parameters_json_schema={
-        "type": "object",
-        "properties": {
-            "name": {"type": "string", "description": "Optional name fragment to filter by"},
-            "limit": {"type": "integer", "description": "Max results, 1-25, default 15"},
+
+@lru_cache(maxsize=8)
+def _decl_search(rows_default: int, rows_max: int) -> types.FunctionDeclaration:
+    default, cap = _search_rows(rows_default, rows_max)
+    return types.FunctionDeclaration(
+        name="search_collectibles",
+        description="Released collectibles whose name contains a fragment (or any), rarest first.",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Name fragment, optional."},
+                "limit": {"type": "integer", "description": f"Rows, 1-{cap}, default {default}."},
+            },
         },
-    },
-)
+    )
+
 
 _DECL_IMAGE = types.FunctionDeclaration(
     name="get_ball_image",
-    description="Fetch the artwork for a specific released collectible so it can be shown as an attachment.",
+    description="Attach the artwork of one released collectible to the reply.",
     parameters_json_schema={
         "type": "object",
-        "properties": {"name": {"type": "string", "description": "Name of the collectible"}},
+        "properties": {"name": {"type": "string", "description": "Its name."}},
         "required": ["name"],
     },
 )
 
-_CTX_AWARE = {"get_my_collection", "get_my_instances", "get_my_balance", "get_ball_image"}
+_CTX_AWARE = {"get_my_collection", "get_my_instances", "get_my_balance", "get_ball_image", "search_collectibles"}
 _HANDLERS = {
     "get_my_collection": get_my_collection,
     "get_my_instances": get_my_instances,
@@ -497,7 +534,11 @@ _HANDLERS = {
 
 
 def build_tools(
-    allow_stats: bool, allow_artwork: bool, allow_events: bool = False
+    allow_stats: bool,
+    allow_artwork: bool,
+    allow_events: bool = False,
+    rows_default: int = 25,
+    rows_max: int = MAX_COLLECTION_ROWS,
 ) -> tuple[list[types.FunctionDeclaration], set[str]]:
     """
     Build the tool set for a request based on the owner's settings.
@@ -508,14 +549,17 @@ def build_tools(
     instance actually has a currency configured, mirroring how core's own money cog self-disables.
     Events, stats/search and artwork are OFF by default so a curious user can't coax the AI into
     leaking details, images, or unannounced events.
+
+    `rows_default`/`rows_max` go into the list tools' descriptions; pass the same values to the
+    ToolContext so what the model is told matches what it gets.
     """
-    decls = [_DECL_COLLECTION, _DECL_INSTANCES]
+    decls = [_decl_collection(rows_default, rows_max), _decl_instances(rows_default, rows_max)]
     if allow_events:
         decls.append(_DECL_EVENTS)
     if settings.currency_enabled:
         decls.append(_DECL_BALANCE)
     if allow_stats:
-        decls += [_DECL_BALL_INFO, _DECL_SEARCH]
+        decls += [_DECL_BALL_INFO, _decl_search(rows_default, rows_max)]
     if allow_artwork:
         decls.append(_DECL_IMAGE)
     return decls, {d.name for d in decls}
@@ -534,3 +578,38 @@ async def dispatch(name: str, args: dict, ctx: ToolContext) -> dict:
     except Exception as e:
         log.error(f"Tool {name} failed: {e}")
         return {"error": str(e)}
+
+
+# The list in each tool result that can be cut short when the result is too big to send.
+_LISTS = ("results", "events")
+
+
+def shrink_result(result: dict, max_tokens: int) -> dict:
+    """
+    `result` cut down to about `max_tokens`, by keeping the first rows of its list.
+
+    The lists are sorted by what was asked (rarest first, newest first, active events first), so
+    the rows kept are the ones that answer the question. `truncated` tells the model how many were
+    left out, so it can say "and 40 more" instead of claiming the list is complete. A result with no
+    list, or one that doesn't fit even empty, is replaced by an error the model can relay.
+    """
+    if data_tokens(result) <= max_tokens:
+        return result
+    key = next((k for k in _LISTS if isinstance(result.get(k), list)), None)
+    if key is None:
+        return {"error": "This result was too large to send. Ask for less."}
+    rows = result[key]
+
+    def cut(n: int) -> dict:
+        return {**result, key: rows[:n], "truncated": len(rows) - n}
+
+    if data_tokens(cut(0)) > max_tokens:
+        return {"error": "This result was too large to send. Ask for less."}
+    low, high = 0, len(rows)  # cut(low) fits; find the most rows that still fit
+    while low < high:
+        mid = (low + high + 1) // 2
+        if data_tokens(cut(mid)) <= max_tokens:
+            low = mid
+        else:
+            high = mid - 1
+    return cut(low)

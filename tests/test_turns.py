@@ -2,6 +2,7 @@
 
 import asyncio
 
+import aichat.ext.client as client_mod
 from fakes import (
     ALLOWED,
     OTHER,
@@ -41,8 +42,10 @@ async def test_whitelist_is_checked_before_the_cooldown():
     cog.cog_unload()
 
 
-async def test_a_failed_turn_stores_nothing():
+async def test_a_failed_turn_stores_nothing(monkeypatch):
     # 1.5.0: each failure left the question in history, untrimmed, replayed on every later turn.
+    # Six turns of per-minute 429s in a row: no back-off, or each would wait out the last one's.
+    monkeypatch.setattr(client_mod, "PENALTY_BOUNDS", (0.0, 0.0))
     cog = await make_cog(max_history=4)
     install_gemini(lambda *a: err429(per_day=False))
     for i in range(6):

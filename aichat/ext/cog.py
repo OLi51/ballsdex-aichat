@@ -2,6 +2,7 @@ import contextlib
 import logging
 import math
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable
@@ -14,9 +15,11 @@ from google.genai import types
 from ballsdex.core.utils.formatting import pagify
 from settings.models import settings
 
-from .client import FALLBACK_REPLY, is_key_error, run_chat
-from .gemini_queue import GeminiQueue, QueueFullError
+from .client import FALLBACK_REPLY, TurnUsage, is_key_error, run_chat
+from .gemini_queue import GeminiQueue, QueueFullError, TurnStats
+from .profiles import Profile, resolve
 from .quota import BudgetExhaustedError, ChainExhaustedError, DailyBudget, UserCooldown
+from .tokens import TokenEstimator, content_tokens
 from ..models import AIChatSettings, ChatMessage
 
 if TYPE_CHECKING:
@@ -37,8 +40,12 @@ BUDGET_SPENT_REPLY = (
 )
 
 # Reacting costs no API quota and doesn't add a message to the channel, so a user who is going too
-# fast still gets told, without the throttle itself becoming the spam.
+# fast still gets told, without the throttle itself becoming the spam. The same reaction answers a
+# message turned away at the waiting-list door: to the person, both mean "not now, shortly".
 COOLDOWN_REACTION = "⏳"
+
+# /chat's answer when the waiting-list door is shut (see AIChat._admit).
+TOO_BUSY_REPLY = "Lots of people are talking to me right now — try again in a minute or two!"
 
 # The reply is free-form generated text, and the bot sets no restrictive allowed_mentions default,
 # so a reply containing a user, role or @everyone mention would actually ping it — and a user can
@@ -165,6 +172,29 @@ async def _send_reply(send: Callable[..., Awaitable], text: str, attachment_path
         await send(chunk, allowed_mentions=NO_PINGS, **kwargs)
 
 
+def _fit_history(history: list[types.Content], budget: int) -> list[types.Content]:
+    """
+    The newest messages of `history` that fit in `budget` estimated tokens, oldest first.
+
+    max_history counts messages, and messages vary wildly in length: ten one-liners and ten pasted
+    walls of text cost very different amounts, and Gemma re-sends all of it on every tool round
+    against a 16K-a-minute token quota. A window cut this way may open on a reply whose question
+    was cut, so a leading reply goes too, as in _build_history.
+    """
+    kept: list[types.Content] = []
+    used = 0
+    for content in reversed(history):
+        cost = content_tokens(content)
+        if used + cost > budget:
+            break
+        kept.append(content)
+        used += cost
+    kept.reverse()
+    while kept and kept[0].role == "model":
+        kept.pop(0)
+    return kept
+
+
 def _friendly_error(exc: Exception) -> str:
     """
     What to tell the person, judged from every model that was tried, not just the last one.
@@ -197,6 +227,10 @@ class AIChat(commands.Cog):
         # Quota protection, both configured live from the settings row on each use.
         self.cooldown = UserCooldown()
         self.budget = DailyBudget()
+        # Learned across turns: how far the token estimate is off per model, and what a turn costs
+        # (for the waiting-list door).
+        self.estimator = TokenEstimator()
+        self.stats = TurnStats()
         # People with a turn waiting in the queue or being answered. The cooldown alone spaces out
         # *arrivals*; when a turn takes longer than the cooldown, one person could still stack
         # several turns in the queue that everyone else then waits behind.
@@ -216,6 +250,12 @@ class AIChat(commands.Cog):
         Both entry points share one cooldown bucket per person. Keeping them separate — as they
         were, with /chat on a hardcoded decorator — means raising one limit just moves the traffic
         to the other, and the decorator couldn't read the setting anyway.
+
+        The waiting-list door: turns run one at a time, so a busy moment builds a line, and on a
+        free-tier key the line moves at the pace of the quota, not of the model. The tenth person
+        in it would wait minutes for a one-line answer. When the estimated wait (see TurnStats)
+        passes max_wait_seconds, the message is turned away now instead. It doesn't use up the
+        person's cooldown: trying again soon is exactly what they're told to do.
         """
         self.cooldown.seconds = config.user_cooldown_seconds
         retry_after = self.cooldown.retry_after(user_id)
@@ -224,6 +264,11 @@ class AIChat(commands.Cog):
             return f"Give me a moment to catch up — try again in {math.ceil(retry_after)}s."
         if user_id in self._active:
             return "I'm still working on your last message — give me a moment!"
+        if config.max_wait_seconds > 0:
+            wait = self.stats.estimated_wait(self.queue.turns_ahead, resolve(config))
+            if wait > config.max_wait_seconds:
+                log.info(f"Waiting list full: about {wait:.0f}s for {self.queue.turns_ahead} turns ahead")
+                return TOO_BUSY_REPLY
         self.cooldown.stamp(user_id)
         self._active.add(user_id)
         return None
@@ -281,6 +326,23 @@ class AIChat(commands.Cog):
         if keep_ids:
             await ChatMessage.objects.filter(channel_id=channel_id).exclude(pk__in=keep_ids).adelete()
 
+    async def _chain(self, config: AIChatSettings, profile: Profile) -> list[str]:
+        """
+        The models this turn may use, best first, or a BudgetExhaustedError saying why there are none.
+
+        Refreshes today's counts (budget.check), then drops models past the profile's daily stop.
+        """
+        await self.budget.check(config.daily_request_budget)
+        chain = list(profile.models)
+        stopped = self.budget.stopped(chain, profile.daily_stop)
+        if stopped:
+            chain = [m for m in chain if m not in stopped]
+            if not chain:
+                raise BudgetExhaustedError(f"every model has reached the daily stop of {profile.daily_stop} requests")
+        if self.budget.chain_spent(chain):
+            raise ChainExhaustedError("every model in the chain has spent its daily quota")
+        return chain
+
     async def _run_turn(self, config: AIChatSettings, turn: _Turn) -> tuple[str, Path | None]:
         """
         One whole turn, run as a single queue job.
@@ -296,19 +358,44 @@ class AIChat(commands.Cog):
           arrival, every failed turn left an unanswered question that was replayed as context on
           every later turn — and was never trimmed, since trimming only ran after a success.
         """
-        self.queue.set_rate(config.requests_per_minute)
-        await self.budget.check(config.daily_request_budget)
-        chain = config.model_chain
-        if self.budget.chain_spent(chain):
-            raise ChainExhaustedError("every model in the chain has spent its daily quota")
+        profile = resolve(config)
+        self.queue.configure(profile)
+        chain = await self._chain(config, profile)
 
         # The current message is added in memory below, so read one fewer from the database. At
         # least the message itself is always sent, whatever max_history says.
         max_history = max(config.max_history, 1)
         history = await self._build_history(turn.channel_id, max_history - 1)
-        history.append(types.UserContent(parts=[types.Part.from_text(text=turn.history_line)]))
+        current = types.UserContent(parts=[types.Part.from_text(text=turn.history_line)])
+        if profile.history_tokens:
+            history = _fit_history(history, profile.history_tokens - content_tokens(current))
+        history.append(current)
 
-        reply, attachment_path = await run_chat(
+        usage = TurnUsage()
+        started = time.monotonic()
+        try:
+            reply, attachment_path = await self._ask(config, profile, chain, turn, history, usage)
+        finally:
+            if usage.requests:
+                self.stats.observe(time.monotonic() - started, usage.requests, usage.input_tokens)
+
+        # The "tangled up" line is an apology, not an answer; keeping it would only teach the model
+        # to repeat it. The question goes too, so retrying doesn't send it twice.
+        if reply != FALLBACK_REPLY:
+            await self._save_exchange(turn, reply)
+            await self._trim_history(turn.channel_id, max_history)
+        return reply, attachment_path
+
+    async def _ask(
+        self,
+        config: AIChatSettings,
+        profile: Profile,
+        chain: list[str],
+        turn: _Turn,
+        history: list[types.Content],
+        usage: TurnUsage,
+    ) -> tuple[str, Path | None]:
+        return await run_chat(
             api_key=config.api_key,
             models=chain,
             system_prompt=_build_system_prompt(config.personality, speaker=turn.author_name),
@@ -325,14 +412,11 @@ class AIChat(commands.Cog):
             exhausted_models=self.budget.exhausted_models,
             on_daily_exhausted=self.budget.mark_exhausted,
             on_daily_recovered=self.budget.mark_recovered,
+            profile=profile,
+            estimator=self.estimator,
+            on_usage=self.budget.record_tokens,
+            usage=usage,
         )
-
-        # The "tangled up" line is an apology, not an answer; keeping it would only teach the model
-        # to repeat it. The question goes too, so retrying doesn't send it twice.
-        if reply != FALLBACK_REPLY:
-            await self._save_exchange(turn, reply)
-            await self._trim_history(turn.channel_id, max_history)
-        return reply, attachment_path
 
     async def _converse(
         self,
@@ -342,6 +426,9 @@ class AIChat(commands.Cog):
         typing: Callable[[], contextlib.AbstractAsyncContextManager],
     ):
         """Queue an admitted turn, wait for it, and send whatever came of it."""
+        # Before submitting, so the job timeout for this turn is already the profile's: the queue
+        # reads it when the job starts.
+        self.queue.configure(resolve(config))
         try:
             async with typing():
                 reply, attachment_path = await self.queue.submit(lambda: self._run_turn(config, turn))

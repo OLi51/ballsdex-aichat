@@ -11,8 +11,7 @@ class AIChatSettingsAdmin(admin.ModelAdmin):
             {
                 "fields": (
                     "enabled",
-                    "model",
-                    "fallback_models",
+                    "profile",
                     "api_key",
                     "personality",
                     "max_history",
@@ -23,9 +22,17 @@ class AIChatSettingsAdmin(admin.ModelAdmin):
         (
             "Quota protection",
             {
-                "fields": ("requests_per_minute", "user_cooldown_seconds", "daily_request_budget"),
-                "description": "How hard the bot is allowed to lean on your API key. See Daily usage for "
-                "what it has actually spent.",
+                "fields": ("user_cooldown_seconds", "max_wait_seconds", "daily_request_budget"),
+                "description": "How hard the bot is allowed to lean on your API key. The Gemini and Gemma "
+                "profiles set their own per-minute and per-day limits; these apply on top, to every profile. "
+                "See Daily usage for what it has actually spent.",
+            },
+        ),
+        (
+            "Custom profile",
+            {
+                "fields": ("model", "fallback_models", "requests_per_minute"),
+                "description": "Only used when the profile is Custom. The built-in profiles ignore these.",
             },
         ),
         (
@@ -46,7 +53,7 @@ class AIChatSettingsAdmin(admin.ModelAdmin):
 class DailyUsageAdmin(admin.ModelAdmin):
     """Read-only: this is the bot's own accounting, and editing it would only mislead the budget."""
 
-    list_display = ("date", "model", "requests", "exhausted")
+    list_display = ("date", "model", "requests", "input_tokens", "output_tokens", "exhausted")
     list_filter = ("model", "exhausted")
     ordering = ("-date", "model")
 

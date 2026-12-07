@@ -19,12 +19,24 @@ OTHER = 222222222222222222
 
 
 class FakeResponse:
-    def __init__(self, text=None, calls=None):
+    """
+    A response with text or function calls. `usage` = (input, output) tokens adds usage_metadata,
+    which real responses carry and the default fake leaves out; `thoughts` adds thinking parts.
+    """
+
+    def __init__(self, text=None, calls=None, usage=None, thoughts=()):
         self.text = text
         self.function_calls = calls or None
-        parts = [types.Part.from_function_call(name=c.name, args=c.args) for c in (calls or [])]
-        content = types.Content(role="model", parts=parts or [types.Part.from_text(text=text or "")])
+        parts = [types.Part(text=t, thought=True) for t in thoughts]
+        parts += [types.Part.from_function_call(name=c.name, args=c.args) for c in (calls or [])]
+        if not calls:
+            parts.append(types.Part.from_text(text=text or ""))
+        content = types.Content(role="model", parts=parts)
         self.candidates = [SimpleNamespace(content=content)]
+        if usage is not None:
+            self.usage_metadata = types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=usage[0], candidates_token_count=usage[1]
+            )
 
 
 def call(name, **args):
@@ -183,12 +195,18 @@ class FakeBot:
 
 
 async def make_cog(**settings) -> AIChat:
-    """A cog over an empty database and a settings row; defaults make every limit a non-issue."""
+    """
+    A cog over an empty database and a settings row; defaults make every limit a non-issue.
+
+    The custom profile by default, so a test names its own models ("primary", "fallback") and
+    rate; tests of the built-in profiles pass profile="gemini" or "gemma".
+    """
     await ChatMessage.objects.all().adelete()
     await DailyUsage.objects.all().adelete()
     await AIChatSettings.objects.all().adelete()
     values = dict(
         enabled=True,
+        profile="custom",
         api_key="k",
         model="primary",
         fallback_models="fallback",

@@ -18,7 +18,23 @@ class AIChatSettings(models.Model):
     Singleton configuration for the AI chat package, editable from the admin panel.
     """
 
+    class Profile(models.TextChoices):
+        GEMINI = "gemini", "Gemini Flash-Lite (best replies, about 950 requests a day)"
+        GEMMA = "gemma", "Gemma 4 (busy bots, about 27,000 requests a day, slower)"
+        CUSTOM = "custom", "Custom (your own models and rate, below)"
+
     enabled = models.BooleanField(default=False, help_text="Master switch for the AI chat feature.")
+    profile = models.CharField(
+        max_length=16,
+        choices=Profile.choices,
+        default=Profile.GEMINI,
+        help_text="Which models answer, and every limit that keeps them inside Google's free tier. Gemini: "
+        "3.5 Flash-Lite, then 3.1 Flash-Lite, at most 475 requests a day each. Gemma: Gemma 4 26B and 31B, "
+        "at most 13,680 requests a day each, but only 14K input tokens a minute each, so replies are shorter "
+        "on context, lookups return fewer rows, and busy moments mean waiting. Both share the work between "
+        "their two models. Custom uses the model, fallback models and requests-per-minute fields below "
+        "instead, with no token limits: for paid keys and other setups.",
+    )
     api_key = models.CharField(
         max_length=200,
         blank=True,
@@ -29,7 +45,7 @@ class AIChatSettings(models.Model):
     model = models.CharField(
         max_length=64,
         default="gemini-3.5-flash-lite",
-        help_text="Primary Gemini model ID used for chat (see ai.google.dev/gemini-api/docs/models). "
+        help_text="Custom profile only. Primary Gemini model ID used for chat (see ai.google.dev/gemini-api/docs/models). "
         "gemini-3.5-flash-lite is a meaningfully better model than 3.1 Flash-Lite (notably stronger on "
         "coding/agentic and long-context benchmarks per Google's own release) with the SAME free-tier limits "
         "— ~500 requests/day at 15/min, versus ~20/day for the full Flash models. If this returns a 404, the "
@@ -39,7 +55,8 @@ class AIChatSettings(models.Model):
     fallback_models = models.TextField(
         blank=True,
         default="gemini-3.1-flash-lite",
-        help_text="Semicolon-separated backup model IDs, tried in order if the primary fails or hits its quota. "
+        help_text="Custom profile only. Semicolon-separated backup model IDs, tried in order if the primary fails or "
+        "hits its quota. "
         "Each free model has its own separate daily allowance, so a backup both survives an outdated primary "
         "ID and stacks extra daily capacity. gemini-3.1-flash-lite has the exact same free-tier limits as the "
         "default primary model (~500/day, 15/min) and its own separate quota, so this roughly doubles daily "
@@ -61,7 +78,8 @@ class AIChatSettings(models.Model):
     )
     requests_per_minute = models.PositiveIntegerField(
         default=12,
-        help_text="Max Gemini API requests per minute PER MODEL, across every server this bot is in. Keep it "
+        help_text="Custom profile only. Max Gemini API requests per minute PER MODEL, across every server this bot "
+        "is in. Keep it "
         "a bit under your API key's actual quota (the free tier is 15/min). The free tier meters each model "
         "separately, so a primary plus one fallback gives you two independent buckets — the bot prefers the "
         "primary and only spills over to a fallback when the primary's bucket is busy. Note this counts API "
@@ -85,6 +103,13 @@ class AIChatSettings(models.Model):
         "the only limit). Counts real API requests across all models, and resets at midnight US Pacific, "
         "the same moment Google's free daily quotas do. Useful to guarantee the key survives a traffic "
         "spike; the free tier gives roughly 500 requests/day per model.",
+    )
+    max_wait_seconds = models.PositiveIntegerField(
+        default=60,
+        help_text="The waiting-list door: when a new message would wait longer than this for its turn, the bot "
+        "turns it away instead of queueing it (⏳ on a mention, a quiet note on /chat). Without it, a busy "
+        "moment queues people for minutes behind each other. The wait is estimated from how many turns are "
+        "ahead and how long turns are taking. 0 turns the door off.",
     )
     allowed_channel_ids = models.TextField(
         blank=True,
@@ -158,6 +183,8 @@ class DailyUsage(models.Model):
     date = models.DateField(help_text="US Pacific date, matching when Google's daily quotas reset")
     model = models.CharField(max_length=64, help_text="Gemini model ID the requests were sent to")
     requests = models.PositiveIntegerField(default=0)
+    input_tokens = models.PositiveBigIntegerField(default=0, help_text="Input tokens the API reported")
+    output_tokens = models.PositiveBigIntegerField(default=0, help_text="Output tokens the API reported")
     exhausted = models.BooleanField(
         default=False,
         help_text="Set when this model reported its DAILY quota spent. The model is then tried last "

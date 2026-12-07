@@ -1,14 +1,27 @@
 import asyncio
 import logging
+import math
 import time
+from collections import deque
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
+
+if TYPE_CHECKING:
+    from .profiles import Profile
 
 log = logging.getLogger("ballsdex.packages.aichat")
 
 
 class QueueFullError(Exception):
     """Raised when a job is submitted while the queue is already at capacity."""
+
+
+class RequestTooLargeError(Exception):
+    """A request needs more input tokens than the model's per-minute window can ever hold."""
+
+
+# Google's per-minute quotas count over a minute; so does the token window.
+WINDOW_SECONDS = 60.0
 
 
 @dataclass
@@ -19,39 +32,106 @@ class _Job:
 
 class RateLimiter:
     """
-    Minimum-interval gate around individual Gemini API requests.
+    Gate around individual API requests to one model: requests per minute, and optionally input
+    tokens per minute.
 
     This deliberately sits at the API call site rather than around a whole chat turn. One turn
-    issues one request per tool round (up to MAX_TOOL_ROUNDS), plus a fresh set for every model
-    in the fallback chain that gets tried — so pacing per turn under-counts actual API usage by
-    however many tools the model decides to call, which is exactly the number we don't know in
-    advance. Gating here makes `requests_per_minute` mean requests per minute.
+    issues one request per tool round, plus a fresh set for every model in the chain that gets
+    tried — so pacing per turn under-counts actual API usage by however many tools the model decides
+    to call, which is exactly the number we don't know in advance. Gating here makes
+    `requests_per_minute` mean requests per minute.
+
+    Requests are paced to a minimum interval. Tokens are counted in a rolling 60-second window: a
+    request waits until the window has room for its estimated input tokens, and the estimate is
+    replaced by the API's own count once the response says it (settle). Every tool round re-sends the
+    whole conversation, so on a small token quota (Gemma's 16K a minute) the window binds long before
+    the request rate does.
     """
 
-    def __init__(self, requests_per_minute: int = 12):
+    def __init__(self, requests_per_minute: int = 12, tokens_per_minute: int | None = None):
         self._lock = asyncio.Lock()
-        self._last_call = 0.0
-        self.set_rate(requests_per_minute)
+        self._last_call = float("-inf")
+        self._blocked_until = float("-inf")
+        # [timestamp, tokens] per request still inside the window; lists, so settle() can fix one.
+        self._window: deque[list[float]] = deque()
+        self.set_rate(requests_per_minute, tokens_per_minute)
 
-    def set_rate(self, requests_per_minute: int):
+    def set_rate(self, requests_per_minute: int, tokens_per_minute: int | None = None):
         self.min_interval = 60.0 / max(requests_per_minute, 1)
+        self.tokens_per_minute = tokens_per_minute or None
 
-    def wait_time(self) -> float:
+    def _prune(self, now: float):
+        while self._window and self._window[0][0] <= now - WINDOW_SECONDS:
+            self._window.popleft()
+
+    def tokens_in_window(self) -> int:
+        self._prune(time.monotonic())
+        return int(sum(tokens for _, tokens in self._window))
+
+    def wait_time(self, tokens: int = 0) -> float:
         """
-        Seconds until this bucket would let a request through, without taking the slot.
+        Seconds until this bucket would let a request of `tokens` input tokens through, without
+        taking the slot. math.inf when the request is bigger than the whole window.
 
-        A peek, so the caller can compare buckets and pick the least congested one before
+        A peek, so the caller can compare buckets and pick the one with room soonest before
         committing to a model. Never blocks and never reserves anything.
         """
-        return max(0.0, self.min_interval - (time.monotonic() - self._last_call))
+        now = time.monotonic()
+        wait = max(0.0, self.min_interval - (now - self._last_call), self._blocked_until - now)
+        limit = self.tokens_per_minute
+        if limit and tokens:
+            if tokens > limit:
+                return math.inf
+            self._prune(now)
+            excess = sum(t for _, t in self._window) + tokens - limit
+            # Room appears as the oldest requests age out of the window.
+            for stamp, spent in self._window:
+                if excess <= 0:
+                    break
+                excess -= spent
+                wait = max(wait, stamp + WINDOW_SECONDS - now)
+        return wait
 
-    async def acquire(self):
-        """Block until it's safe to issue the next API request."""
+    async def acquire(self, tokens: int = 0) -> list[float]:
+        """
+        Block until it's safe to issue the next API request, and take the slot.
+
+        Returns the window entry for this request, so the caller can settle() it with the real
+        count. Raises RequestTooLargeError for a request no wait would let through.
+        """
         async with self._lock:
-            wait = self.min_interval - (time.monotonic() - self._last_call)
-            if wait > 0:
+            while True:
+                wait = self.wait_time(tokens)
+                if wait == math.inf:
+                    raise RequestTooLargeError(
+                        f"{tokens} input tokens is more than the {self.tokens_per_minute} a minute this model allows"
+                    )
+                if wait <= 0:
+                    break
                 await asyncio.sleep(wait)
-            self._last_call = time.monotonic()
+            now = time.monotonic()
+            self._last_call = now
+            entry = [now, float(tokens)]
+            if self.tokens_per_minute:
+                self._prune(now)
+                self._window.append(entry)
+            return entry
+
+    @staticmethod
+    def settle(entry: list[float], tokens: int | None):
+        """Replace a request's estimated tokens with the count the API reported."""
+        if tokens:
+            entry[1] = float(tokens)
+
+    def penalize(self, seconds: float):
+        """
+        Keep requests off this model for a while: it answered with a per-minute 429.
+
+        The pacing is set below Google's limits, so a per-minute 429 means something else is using
+        the same quota (another bot or feature on the key) or the estimate was low. Retrying the
+        same model at once would only collect another 429.
+        """
+        self._blocked_until = max(self._blocked_until, time.monotonic() + seconds)
 
 
 class ModelLimiters:
@@ -73,25 +153,29 @@ class ModelLimiters:
     # waiting for it would be visible to the user — below that, chain order (i.e. quality) wins.
     ORDER_GRANULARITY = 1.0
 
-    def __init__(self, requests_per_minute: int = 12):
+    def __init__(self, requests_per_minute: int = 12, tokens_per_minute: int | None = None):
         self._rpm = max(requests_per_minute, 1)
+        self._tpm = tokens_per_minute or None
         self._limiters: dict[str, RateLimiter] = {}
 
-    def set_rate(self, requests_per_minute: int):
+    def set_rate(self, requests_per_minute: int, tokens_per_minute: int | None = None):
         self._rpm = max(requests_per_minute, 1)
+        self._tpm = tokens_per_minute or None
         for limiter in self._limiters.values():
-            limiter.set_rate(self._rpm)
+            limiter.set_rate(self._rpm, self._tpm)
 
     def get(self, model: str) -> RateLimiter:
         limiter = self._limiters.get(model)
         if limiter is None:
-            limiter = RateLimiter(self._rpm)
+            limiter = RateLimiter(self._rpm, self._tpm)
             self._limiters[model] = limiter
         return limiter
 
-    def order(self, models: list[str], exhausted: set[str] | None = None) -> list[str]:
+    def order(self, models: list[str], exhausted: set[str] | None = None, tokens: int = 0) -> list[str]:
         """
-        The chain re-sorted least-congested-first, ties keeping their original (quality) order.
+        The chain re-sorted to the model with room soonest first, ties keeping their original
+        (quality) order. `tokens` is the estimated size of the turn's first request, so a model
+        whose token window is full yields to one whose window has room.
 
         `sorted` is stable, so equal buckets — the normal case on a quiet instance — leave the
         list exactly as the owner configured it.
@@ -104,10 +188,12 @@ class ModelLimiters:
         bot mute.
         """
         exhausted = exhausted or set()
-        return sorted(
-            models,
-            key=lambda m: (m in exhausted, int(self.get(m).wait_time() / self.ORDER_GRANULARITY)),
-        )
+
+        def soonest(model: str) -> float:
+            wait = self.get(model).wait_time(tokens)
+            return wait if wait == math.inf else float(int(wait / self.ORDER_GRANULARITY))
+
+        return sorted(models, key=lambda m: (m in exhausted, soonest(m)))
 
 
 class GeminiQueue:
@@ -127,16 +213,22 @@ class GeminiQueue:
     def __init__(self, requests_per_minute: int = 12, max_queue_size: int = 30, job_timeout: float = 180.0):
         self.limiters = ModelLimiters(requests_per_minute)
         self.max_queue_size = max_queue_size
-        # Generous, because a turn's duration now includes the limiter waiting out the interval
-        # before each of its requests: at 12/minute a six-round turn can legitimately spend most
-        # of a minute just holding the rate down. This is a ceiling for a wedged request, not a
-        # target.
+        # Generous, because a turn's duration includes the limiters waiting out the interval and
+        # the token window before each of its requests: at 12/minute a five-round turn can
+        # legitimately spend most of a minute just holding the rate down, and on Gemma a turn may
+        # wait for the token window to empty. A ceiling for a wedged request, not a target.
         self.job_timeout = job_timeout
         self._queue: asyncio.Queue[_Job] = asyncio.Queue()
         self._worker_task: asyncio.Task | None = None
+        self._running = 0
 
-    def set_rate(self, requests_per_minute: int):
-        self.limiters.set_rate(requests_per_minute)
+    def set_rate(self, requests_per_minute: int, tokens_per_minute: int | None = None):
+        self.limiters.set_rate(requests_per_minute, tokens_per_minute)
+
+    def configure(self, profile: "Profile"):
+        """Pacing and the job timeout for the profile the next turn runs under."""
+        self.set_rate(profile.requests_per_minute, profile.tokens_per_minute)
+        self.job_timeout = profile.job_timeout
 
     def start(self):
         if self._worker_task is None or self._worker_task.done():
@@ -163,6 +255,11 @@ class GeminiQueue:
     def pending(self) -> int:
         return self._queue.qsize()
 
+    @property
+    def turns_ahead(self) -> int:
+        """Turns a newcomer would wait behind: everything queued, plus the one being answered."""
+        return self._queue.qsize() + self._running
+
     async def submit(self, coro_factory: Callable[[], Awaitable[Any]]) -> Any:
         """Queue a job and wait for its result, respecting the configured request rate."""
         if self._queue.qsize() >= self.max_queue_size:
@@ -175,6 +272,7 @@ class GeminiQueue:
     async def _worker(self):
         while True:
             job = await self._queue.get()
+            self._running = 1
             try:
                 result = await asyncio.wait_for(job.coro_factory(), timeout=self.job_timeout)
                 if not job.future.done():
@@ -191,4 +289,40 @@ class GeminiQueue:
                 if not job.future.done():
                     job.future.set_exception(e)
             finally:
+                self._running = 0
                 self._queue.task_done()
+
+
+class TurnStats:
+    """
+    Running averages of what one turn costs, for the waiting-list door.
+
+    The queue makes everyone wait their turn, which is fine for a few people and awful for twenty:
+    the last one waits minutes for "what's my best attack card?". The door refuses a new message up
+    front when its estimated wait is too long, instead of letting it sit in line. The estimate is
+    turns ahead times the time one turn takes, which is the slowest of: how long turns actually
+    take, how long the request pacing makes them, and how long the token window makes them.
+    """
+
+    WEIGHT = 0.2
+
+    def __init__(self, seconds: float = 4.0, requests: float = 1.5, tokens: float = 3_000.0):
+        # Priors for a fresh start; real turns replace them within a few dozen.
+        self.seconds = seconds
+        self.requests = requests
+        self.tokens = tokens
+
+    def observe(self, seconds: float, requests: int, tokens: int):
+        w = self.WEIGHT
+        self.seconds += w * (seconds - self.seconds)
+        self.requests += w * (requests - self.requests)
+        self.tokens += w * (tokens - self.tokens)
+
+    def seconds_per_turn(self, profile: "Profile") -> float:
+        models = max(len(profile.models), 1)
+        by_requests = self.requests * 60.0 / (profile.requests_per_minute * models)
+        by_tokens = self.tokens * 60.0 / (profile.tokens_per_minute * models) if profile.tokens_per_minute else 0.0
+        return max(self.seconds, by_requests, by_tokens)
+
+    def estimated_wait(self, turns_ahead: int, profile: "Profile") -> float:
+        return turns_ahead * self.seconds_per_turn(profile)

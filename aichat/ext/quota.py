@@ -59,6 +59,23 @@ class ChainExhaustedError(BudgetExhaustedError):
 CHAIN_PROBE_INTERVAL = 30 * 60
 
 
+def retry_delay(exc: Exception, default: float = 30.0) -> float:
+    """
+    Seconds a 429 asks to wait (its RetryInfo `retryDelay`, such as "17s"), or `default`.
+
+    Only used for per-minute 429s: a daily one advertises a short delay that means nothing.
+    """
+    details = getattr(exc, "details", None)
+    try:
+        for entry in (details or {}).get("error", {}).get("details", []) or []:
+            delay = entry.get("retryDelay") if isinstance(entry, dict) else None
+            if isinstance(delay, str) and delay.endswith("s"):
+                return float(delay[:-1])
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return default
+
+
 def is_daily_quota_error(exc: Exception) -> bool:
     """
     True only for a 429 that names a PER-DAY quota, not a per-minute one.
@@ -70,7 +87,8 @@ def is_daily_quota_error(exc: Exception) -> bool:
 
     Google distinguishes them in the QuotaFailure details, e.g.
     `GenerateRequestsPerMinutePerProjectPerModel-FreeTier` versus
-    `GenerateRequestsPerDayPerProjectPerModel-FreeTier`. Note the accompanying `retryDelay` is not
+    `GenerateRequestsPerDayPerProjectPerModel-FreeTier`. A per-minute token 429 names an input-token
+    quota per minute, which this reads as per-minute too, because only "PerDay" counts as daily. Note the accompanying `retryDelay` is not
     usable for this — a hard daily `limit: 0` still comes back advertising a 15-second retry.
     """
     if getattr(exc, "code", None) != 429:
@@ -149,6 +167,7 @@ class DailyBudget:
     def __init__(self):
         self._day: datetime.date | None = None
         self._count = 0
+        self._per_model: dict[str, int] = {}
         self._exhausted: set[str] = set()
         self._lock = asyncio.Lock()
         # -inf, so the first time the whole chain is found flagged after a restart, a probe runs.
@@ -171,6 +190,7 @@ class DailyBudget:
         async with self._lock:
             self._day = day
             self._count = total
+            self._per_model = {r["model"]: r["requests"] for r in rows}
             # Reloaded from the database rather than kept only in memory, so a restart doesn't
             # forget which models are done for the day and go back to burning a rejected request
             # on each of them every turn.
@@ -203,6 +223,22 @@ class DailyBudget:
             log.warning(f"Could not clear the daily-exhausted flag on {model}: {e}")
         else:
             log.info(f"{model} is answering again; its daily-exhausted flag is cleared")
+
+    def used(self, model: str) -> int:
+        """Requests sent to this model today, as of the last refresh plus this process's own."""
+        return self._per_model.get(model, 0)
+
+    def stopped(self, chain: list[str], daily_stop: int | None) -> set[str]:
+        """
+        Models in `chain` that have reached the profile's daily stop.
+
+        The stop sits a little under Google's own daily quota. A model past it is left alone until
+        Pacific midnight rather than tried last: unlike the exhausted flag, this is our own count,
+        not a guess from one response, and the margin is there for whatever else uses the key.
+        """
+        if not daily_stop:
+            return set()
+        return {m for m in chain if self.used(m) >= daily_stop}
 
     def chain_spent(self, chain: list[str]) -> bool:
         """
@@ -239,13 +275,24 @@ class DailyBudget:
                 # Rolled over mid-turn; the new day starts from whatever is already persisted.
                 self._day = day
                 self._count = 0
+                self._per_model = {}
             self._count += 1
+            self._per_model[model] = self._per_model.get(model, 0) + 1
         try:
             await sync_to_async(_increment)(day, model)
         except Exception as e:
             # The budget is a safety net, not a correctness requirement — never let bookkeeping
             # take down a reply that the API already answered.
             log.warning(f"Could not record Gemini usage for {model}: {e}")
+
+    async def record_tokens(self, model: str, input_tokens: int | None, output_tokens: int | None):
+        """Add one response's reported token counts to today's row for the model."""
+        if not input_tokens and not output_tokens:
+            return
+        try:
+            await sync_to_async(_add_tokens)(quota_day(), model, input_tokens or 0, output_tokens or 0)
+        except Exception as e:
+            log.warning(f"Could not record token usage for {model}: {e}")
 
 
 def _increment(day: datetime.date, model: str):
@@ -258,6 +305,13 @@ def _increment(day: datetime.date, model: str):
     """
     obj, _ = DailyUsage.objects.get_or_create(date=day, model=model)
     DailyUsage.objects.filter(pk=obj.pk).update(requests=F("requests") + 1)
+
+
+def _add_tokens(day: datetime.date, model: str, input_tokens: int, output_tokens: int):
+    obj, _ = DailyUsage.objects.get_or_create(date=day, model=model)
+    DailyUsage.objects.filter(pk=obj.pk).update(
+        input_tokens=F("input_tokens") + input_tokens, output_tokens=F("output_tokens") + output_tokens
+    )
 
 
 def _set_exhausted(day: datetime.date, model: str, exhausted: bool):

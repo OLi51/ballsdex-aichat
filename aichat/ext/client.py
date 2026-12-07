@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import logging
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -8,9 +9,11 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 
-from .gemini_queue import ModelLimiters
-from .quota import is_daily_quota_error
-from .tools import ToolContext, build_tools, dispatch
+from .gemini_queue import ModelLimiters, RequestTooLargeError
+from .profiles import Profile
+from .quota import is_daily_quota_error, retry_delay
+from .tokens import TokenEstimator, data_tokens, request_tokens, text_tokens
+from .tools import ToolContext, build_tools, dispatch, shrink_result
 
 log = logging.getLogger("ballsdex.packages.aichat")
 
@@ -24,8 +27,54 @@ FALLBACK_REPLY = "I got a bit tangled up thinking about that one — mind trying
 # One request that hangs should cost that model, not the whole turn: without a per-request limit a
 # stalled connection sat there until the queue's job timeout killed the turn, and the fallback
 # models never got a chance. A flash-lite reply takes seconds, so a minute is a ceiling, not a
-# target.
+# target. Profiles set their own (Gemma is slower).
 REQUEST_TIMEOUT_SECONDS = 60
+
+# How long a model is kept out of the rotation after a per-minute 429, whatever the 429 asks for:
+# at least long enough not to collect another one at once, never so long that a bad hint stalls it.
+PENALTY_BOUNDS = (5.0, 60.0)
+
+# Tokens kept spare when cutting tool results to fit the request cap: the estimate is calibrated to
+# err high, but not by a fixed amount.
+FIT_MARGIN = 200
+
+# Turn-level defaults for when no profile is given: 1.5.1's behaviour, no token caps.
+_DEFAULT_PROFILE = Profile(
+    key="default", models=(), requests_per_minute=12, tool_rounds=MAX_TOOL_ROUNDS, request_timeout=REQUEST_TIMEOUT_SECONDS
+)
+
+
+@dataclass
+class TurnUsage:
+    """What one turn cost: API requests made, and input/output tokens as reported (or estimated)."""
+
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    models: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _Meter:
+    """Everything _run_once needs to size, pace and account for its requests."""
+
+    profile: Profile
+    system_prompt: str
+    decls: list[types.FunctionDeclaration]
+    limiters: ModelLimiters | None
+    estimator: TokenEstimator | None
+    usage: TurnUsage
+    on_request: Callable[[str], Awaitable[None]] | None = None
+    on_usage: Callable[[str, int, int], Awaitable[None]] | None = None
+
+    def estimate(self, model: str, contents: list[types.Content], with_tools: bool) -> tuple[int, int]:
+        """(raw estimate, estimate scaled for this model) of a request's input tokens."""
+        raw = request_tokens(self.system_prompt, self.decls if with_tools else [], contents)
+        scaled = self.estimator.scale(model, raw) if self.estimator else raw
+        return raw, scaled
+
+    def factor(self, model: str) -> float:
+        return self.estimator.factor(model) if self.estimator else 1.0
 
 
 def _network_errors() -> tuple[type[BaseException], ...]:
@@ -100,6 +149,95 @@ def _without_tools(config: types.GenerateContentConfig) -> types.GenerateContent
     return types.GenerateContentConfig(system_instruction=config.system_instruction, tools=None)
 
 
+def _without_thoughts(content: types.Content) -> types.Content:
+    """
+    The model's turn without its thinking text, for re-sending with the tool results.
+
+    Thinking parts are the model's own scratch work. Re-sent, they'd be paid for again on every
+    later round, against a 16K-a-minute token cap on Gemma. Function calls are always kept, with any
+    thought signature they carry, because the API needs those back.
+    """
+    parts = [p for p in content.parts or [] if not (p.thought and p.function_call is None)]
+    return types.Content(role=content.role or "model", parts=parts)
+
+
+def _fit_results(
+    meter: _Meter,
+    model: str,
+    contents: list[types.Content],
+    calls: list[types.FunctionCall],
+    results: list[dict],
+    next_with_tools: bool,
+) -> list[dict]:
+    """
+    Tool results cut down so the next request stays under the profile's request cap.
+
+    The room left after everything else in the next request is shared evenly between the calls, and
+    each result keeps as many of its rows as fit (see shrink_result). Without this, one "list all
+    my cards" on Gemma made a request bigger than its whole per-minute token quota, which can never
+    be sent.
+    """
+    cap = meter.profile.max_request_tokens
+    if not cap or not results:
+        return results
+    # The next request is everything so far plus one user message of results; work in raw
+    # (unscaled) tokens, because that's what the result sizes are measured in.
+    raw_cap = cap / meter.factor(model) - FIT_MARGIN
+    base, _ = meter.estimate(model, contents + [types.Content(role="user", parts=[])], next_with_tools)
+    share = (raw_cap - base) / len(results)
+    fitted = []
+    for call, result in zip(calls, results):
+        budget = int(share - text_tokens(call.name))
+        if data_tokens(result) > budget:
+            log.info(f"Cutting the {call.name} result to about {max(budget, 0)} tokens to fit the request cap")
+            result = shrink_result(result, max(budget, 0))
+        fitted.append(result)
+    return fitted
+
+
+async def _send(
+    *,
+    client: genai.Client,
+    model: str,
+    config: types.GenerateContentConfig,
+    contents: list[types.Content],
+    meter: _Meter,
+    with_tools: bool,
+) -> types.GenerateContentResponse:
+    """One API request: sized, paced, counted, and its reported usage recorded."""
+    raw, estimate = meter.estimate(model, contents, with_tools)
+    cap = meter.profile.max_request_tokens
+    if cap and estimate > cap:
+        raise RequestTooLargeError(f"about {estimate} input tokens is over this profile's {cap}-token request cap")
+
+    # Every round is a separate API request, and so is every retry against a fallback model, so
+    # the gate lives here, not around the turn as a whole. Each model has its own bucket, because
+    # the free tier meters per model.
+    entry = await meter.limiters.get(model).acquire(estimate) if meter.limiters is not None else None
+    # Counted before the call, not after: a request that 429s or times out has still been made,
+    # and a budget that only counts successes would keep spending after the key is done.
+    meter.usage.requests += 1
+    meter.usage.models.append(model)
+    if meter.on_request is not None:
+        await meter.on_request(model)
+    response = await client.aio.models.generate_content(model=model, contents=contents, config=config)
+
+    usage = getattr(response, "usage_metadata", None)
+    reported_in = getattr(usage, "prompt_token_count", None) or None
+    reported_out = (getattr(usage, "candidates_token_count", None) or 0) + (
+        getattr(usage, "thoughts_token_count", None) or 0
+    )
+    if entry is not None:
+        meter.limiters.get(model).settle(entry, reported_in)
+    if meter.estimator is not None:
+        meter.estimator.observe(model, raw, reported_in)
+    meter.usage.input_tokens += reported_in or estimate
+    meter.usage.output_tokens += reported_out
+    if meter.on_usage is not None and (reported_in or reported_out):
+        await meter.on_usage(model, reported_in or 0, reported_out)
+    return response
+
+
 async def _run_once(
     *,
     client: genai.Client,
@@ -107,43 +245,50 @@ async def _run_once(
     config: types.GenerateContentConfig,
     history: list[types.Content],
     ctx: ToolContext,
-    limiters: ModelLimiters | None = None,
-    on_request: Callable[[str], Awaitable[None]] | None = None,
+    meter: _Meter,
 ) -> tuple[str, Path | None]:
     """One model+toolset attempt, including the function-calling loop."""
     ctx.pending_attachment = None  # reset in case a prior attempt half-populated it
     contents = list(history)
-    for round_index in range(MAX_TOOL_ROUNDS):
+    rounds = max(meter.profile.tool_rounds, 1)
+    cap = meter.profile.max_request_tokens
+    for round_index in range(rounds):
         # Spend the last round answering rather than looking something else up. Without this,
         # a question that wants more lookups than we allow burns its final request on a tool
         # call whose result is then thrown away, and the user gets the generic failure line
         # instead of an answer built from everything already gathered.
-        last_round = round_index == MAX_TOOL_ROUNDS - 1
-        round_config = _without_tools(config) if last_round else config
+        last_round = round_index == rounds - 1
+        # Answer now, too, when the conversation has grown too big to send with the tool
+        # declarations: dropping them is the last thing that makes the request smaller.
+        if not last_round and cap and meter.estimate(model, contents, True)[1] > cap:
+            log.info(f"Request would pass the {cap}-token cap with tools; asking {model} to answer now")
+            last_round = True
+        with_tools = not last_round and bool(config.tools)
+        round_config = config if with_tools else _without_tools(config)
 
-        # Every iteration is a separate API request, and so is every retry against a fallback
-        # model — so the gate lives here, not around the turn as a whole. Each model has its own
-        # bucket, because the free tier meters per model.
-        if limiters is not None:
-            await limiters.get(model).acquire()
-        # Counted before the call, not after: a request that 429s or times out has still been
-        # made, and a budget that only counts successes would keep spending after the key is done.
-        if on_request is not None:
-            await on_request(model)
-        response = await client.aio.models.generate_content(model=model, contents=contents, config=round_config)
+        response = await _send(
+            client=client, model=model, config=round_config, contents=contents, meter=meter, with_tools=with_tools
+        )
         calls = response.function_calls
-        if not calls:
+        if not calls or last_round:
             return response.text or FALLBACK_REPLY, ctx.pending_attachment
 
-        contents.append(response.candidates[0].content)
-        response_parts = []
-        for call in calls:
-            result = await dispatch(call.name, dict(call.args or {}), ctx)
-            response_parts.append(types.Part.from_function_response(name=call.name, response=result))
+        contents.append(_without_thoughts(response.candidates[0].content))
+        results = [await dispatch(call.name, dict(call.args or {}), ctx) for call in calls]
+        next_with_tools = round_index + 1 < rounds - 1
+        results = _fit_results(meter, model, contents, calls, results, next_with_tools)
         # Function results go back as role="user", NOT "tool". Gemini 3.x rejects "tool" outright
         # ("Role 'tool' is not supported"), which silently burned the primary model on every
         # tool-using request and left anyone without a fallback model with no tool calls at all.
-        contents.append(types.Content(role="user", parts=response_parts))
+        contents.append(
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part.from_function_response(name=call.name, response=result)
+                    for call, result in zip(calls, results)
+                ],
+            )
+        )
 
     return FALLBACK_REPLY, ctx.pending_attachment
 
@@ -164,6 +309,10 @@ async def run_chat(
     exhausted_models: set[str] | None = None,
     on_daily_exhausted: Callable[[str], Awaitable[None]] | None = None,
     on_daily_recovered: Callable[[str], Awaitable[None]] | None = None,
+    profile: Profile | None = None,
+    estimator: TokenEstimator | None = None,
+    on_usage: Callable[[str, int, int], Awaitable[None]] | None = None,
+    usage: TurnUsage | None = None,
 ) -> tuple[str, Path | None]:
     """
     Runs one full turn of conversation against Gemini and returns (reply text, optional image
@@ -184,16 +333,45 @@ async def run_chat(
     - Web search is only attached to a model that actually supports it (see model_supports_search),
       so we never waste a call grounding a model whose search quota is zero. If a supported model's
       grounded call still fails, the same model is retried without search before moving on.
+    - A per-minute 429 keeps that model out of the rotation for as long as the 429 asks (within
+      PENALTY_BOUNDS), so the next turn goes to another model instead of collecting another 429.
+
+    Token caps (`profile`): each request's input tokens are estimated before it is sent, paced
+    through the model's token window, and refused if over the profile's request cap. Tool results
+    are cut down to keep the next request under the cap, and a conversation too big to send with
+    tool declarations is answered without them. The token counts the API reports correct the
+    estimate (`estimator`), settle the window, and go to `on_usage`; `usage` collects the turn's
+    totals for the caller.
 
     Tool exposure: the collection tools are always available (speaker's own data only); events,
     stats/search and artwork are gated by the owner's settings.
     """
+    profile = profile or _DEFAULT_PROFILE
+    usage = usage if usage is not None else TurnUsage()
     client = genai.Client(
-        api_key=api_key, http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_SECONDS * 1000)
+        api_key=api_key, http_options=types.HttpOptions(timeout=int(profile.request_timeout * 1000))
     )
     exhausted_models = exhausted_models or set()
-    decls, allowed = build_tools(allow_stats=allow_stats, allow_artwork=allow_artwork, allow_events=allow_events)
-    ctx = ToolContext(discord_id=discord_id, allowed=allowed)
+    decls, allowed = build_tools(
+        allow_stats=allow_stats,
+        allow_artwork=allow_artwork,
+        allow_events=allow_events,
+        rows_default=profile.rows_default,
+        rows_max=profile.rows_max,
+    )
+    ctx = ToolContext(
+        discord_id=discord_id, allowed=allowed, rows_default=profile.rows_default, rows_max=profile.rows_max
+    )
+    meter = _Meter(
+        profile=profile,
+        system_prompt=system_prompt,
+        decls=decls,
+        limiters=limiters,
+        estimator=estimator,
+        usage=usage,
+        on_request=on_request,
+        on_usage=on_usage,
+    )
 
     base_tools: list[types.Tool] = []
     if decls:
@@ -202,7 +380,8 @@ async def run_chat(
     # Build the ordered list of (model, toolset) attempts. For a search-capable model with web
     # search enabled, try it WITH search first, then plain; every model always has a plain attempt.
     attempts: list[tuple[str, list[types.Tool]]] = []
-    for model in limiters.order(models, exhausted_models) if limiters else models:
+    first_request = request_tokens(system_prompt, decls, history)
+    for model in limiters.order(models, exhausted_models, first_request) if limiters else models:
         if allow_web_search and model_supports_search(model):
             attempts.append((model, base_tools + [types.Tool(google_search=types.GoogleSearch())]))
         attempts.append((model, base_tools))
@@ -217,8 +396,7 @@ async def run_chat(
                 config=config,
                 history=history,
                 ctx=ctx,
-                limiters=limiters,
-                on_request=on_request,
+                meter=meter,
             )
         except genai_errors.APIError as e:
             failures.append((model, e))
@@ -228,9 +406,19 @@ async def run_chat(
             # A model that says its *daily* quota is gone will say so again on every turn until
             # Pacific midnight. Remember it, so the chain stops leading with a model that can only
             # reject it — the per-minute limiter can't help here, since the problem isn't pacing.
-            if on_daily_exhausted is not None and is_daily_quota_error(e):
-                await on_daily_exhausted(model)
+            if is_daily_quota_error(e):
+                if on_daily_exhausted is not None:
+                    await on_daily_exhausted(model)
+            elif getattr(e, "code", None) == 429 and limiters is not None:
+                low, high = PENALTY_BOUNDS
+                limiters.get(model).penalize(min(max(retry_delay(e), low), high))
             log.warning(f"Gemini attempt failed (model={model}), trying next: {e}")
+            continue
+        except RequestTooLargeError as e:
+            # Another model's token estimate may differ enough to fit; usually none will, and the
+            # failure says why.
+            failures.append((model, e))
+            log.warning(f"Request too large for {model}, trying next: {e}")
             continue
         except NETWORK_ERRORS as e:
             failures.append((model, e))

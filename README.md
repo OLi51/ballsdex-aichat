@@ -17,8 +17,8 @@ through function calling, so it answers from your bot's real data instead of mak
   - *Overview* — one entry per kind of collectible, with how many copies, rarity, attack/health and
     when it was last caught, plus overall totals and completion percentage.
   - *Individual copies* — one entry per specific collectible, with its own ID, its personal
-    attack/health including that copy's bonus roll, its special and that special's emoji, plus
-    favorite and tradeable flags.
+    attack/health including that copy's bonus roll, its catch date, and its special, favorite and
+    untradeable flags when set.
 
   Either can be ranked by whatever the question calls for (rarest, most owned, strongest, best
   roll, most recent…) and filtered by name, specials-only or favorites-only — so "what's my
@@ -33,16 +33,21 @@ through function calling, so it answers from your bot's real data instead of mak
   setup, no stray mentions of a currency your game doesn't have.
 - **Optional web search** — off by default; when on, uses Gemini's built-in Google Search grounding to
   answer with current information.
-- **Always-on model fallback** — list backup models; if the primary hits its quota, errors, or can't
-  be reached, the next one is used automatically, so the bot keeps working. (A rejected API key
-  stops right there instead — every model would reject it the same way.) A model that has spent its daily quota is
-  remembered and skipped to the back of the queue until it resets, rather than being retried into a
-  rejection every turn.
+- **Two built-in profiles** — *Gemini* (Flash-Lite: the best replies, about 950 requests a day) and
+  *Gemma* (Gemma 4: about 27,000 requests a day, slower, for busy bots). Each profile is two models
+  sharing the work: every turn goes to whichever has room first, and every cap is set just under
+  Google's free tier. *Custom* keeps your own models and rate. See [Profiles](#profiles).
+- **Always-on model fallback** — if a model hits its quota, errors, or can't be reached, the next one
+  is used automatically, so the bot keeps working. (A rejected API key stops right there instead —
+  every model would reject it the same way.) A model that has spent its daily quota is remembered
+  and skipped to the back of the queue until it resets, rather than being retried into a rejection
+  every turn.
 - **Built for shared keys** — every Gemini call goes through a rate-limited queue, so one API key used
   across multiple servers never bursts past its quota. Requests wait their turn instead of dropping.
-- **Quota protection** — a per-model rate limit that routes around a busy model, one per-user cooldown
-  shared by `/chat` and mentions, and an optional daily request budget that makes the bot bow out
-  gracefully rather than start failing. See [Quota protection](#quota-protection).
+- **Quota protection** — request and token pacing per model, a waiting-list door that turns new
+  messages away when the line is too long, one per-user cooldown shared by `/chat` and mentions, a
+  daily stop per model, and an optional daily request budget that makes the bot bow out gracefully
+  rather than start failing. See [Quota protection](#quota-protection).
 - **Free to run** — designed around Google AI Studio's permanent free tier (no credit card).
 
 ## Installation
@@ -51,7 +56,7 @@ Add this to your instance's `config/extra.toml`:
 
 ```toml
 [[ballsdex.packages]]
-location = "git+https://github.com/OLi51/ballsdex-aichat.git@1.5.1"
+location = "git+https://github.com/OLi51/ballsdex-aichat.git@1.6.0"
 path = "aichat"
 enabled = true
 ```
@@ -76,6 +81,12 @@ docker compose down && docker compose up -d
 If you forget to bump the version in `extra.toml`, nothing changes — the pinned tag is what gets
 installed. Check the [releases page](https://github.com/OLi51/ballsdex-aichat/releases) for what's
 new; anything that needs a settings change or a migration is called out in the release notes.
+
+**1.6.0 adds profiles** (see [Profiles](#profiles)). Its migration puts a settings row that was
+still on 1.5.1's defaults (the two Flash-Lite models at 12 a minute) on the built-in **Gemini**
+profile, which uses the same models and adds the new caps. A row you had changed goes on **Custom**,
+which keeps your models and rate exactly as they were. Either way, nothing changes until you pick a
+different profile.
 
 **1.5.1 renamed the Python distribution** from `ballsdex-aichat` to `aichat`, so it matches
 `path = "aichat"` (the package index builds its install snippet from that name). The repository,
@@ -104,28 +115,59 @@ requires the bot to receive DM message events, which **stock Ballsdex does not e
 add `dm_messages=True` to the `discord.Intents(...)` call in `ballsdex/core/bot.py`, then rebuild. Note
 that's a core edit outside this package, and a `git pull` of Ballsdex may revert it.
 
-### Choosing a model (and fallbacks)
+### Profiles
 
-The default is `gemini-3.5-flash-lite` — a meaningfully better model than 3.1 Flash-Lite (notably
-stronger on coding/agentic and long-context benchmarks per Google's own release) while sharing the
-exact same free-tier limits, roughly **500 requests/day at 15/min**, versus ~20/day for every other
-free Flash model. Copy the exact model ID from Google AI Studio if it errors; limits and model IDs
-vary by account and change over time.
+Pick one in the admin panel's `profile` field. Google's free tier meters every model separately, per
+minute and per day, so each built-in profile is **two models that share the work**: a turn goes to
+the first model in the list unless it's busy and the other has room sooner, and a whole turn stays
+on one model. The first model is the better one; the second is there for overflow, and for when the
+first has run out for the day.
 
-`fallback_models` is a semicolon-separated list of backups, tried in order on any failure. Defaults to
-`gemini-3.1-flash-lite`, which has the *exact same* free-tier limits as the default primary
-(~500/day, 15/min) and its own separate daily quota — so out of the box this roughly doubles your
-daily headroom for free, at the cost of slightly weaker responses once it's overflowing to the
-backup. Clear the field if you don't want that. Only add IDs you've confirmed exist on your account:
-Google retires model IDs over time (`gemini-2.5-flash-lite`, for instance, is already gone for new
-projects), so a stale fallback just adds a dead entry.
+- **Gemini** (default): `gemini-3.5-flash-lite`, then `gemini-3.1-flash-lite`. The best replies.
+  The limit that matters is requests per day: 500 per model on the free tier, about **950 a day**
+  between the two after aichat's safety margin. A reply that looks something up costs 2 requests,
+  so think of it as a few hundred conversations a day.
+- **Gemma**: `gemma-4-26b-a4b-it`, then `gemma-4-31b-it`. For busy bots: 14,400 requests per model
+  per day, about **27,000 a day** between the two. Slower, and the free tier allows only 16K input
+  tokens a minute per model, and every lookup re-sends the whole conversation. So this profile
+  sends less: a shorter memory, shorter lists, at most 3 requests per reply, and it waits for the
+  token allowance to refill rather than failing. Measured on Gemma 4's own tokenizer, a plain chat
+  reply costs 1,600 to 2,500 input tokens and the heaviest (two big lookups, then the answer)
+  9,000 to 12,000, so each Gemma model manages at least one reply a minute at worst and five to
+  eight plain ones.
+- **Custom**: your own `model`, `fallback_models` and `requests_per_minute` (in the *Custom
+  profile* section), with no token pacing, daily stop or history budget: how 1.5.1 worked. For a
+  paid key, or models the built-in profiles don't cover.
+
+Every cap, per profile. Google's own free-tier limits are in brackets.
+
+| | Gemini | Gemma | Custom |
+|---|---|---|---|
+| Models | 3.5 Flash-Lite, 3.1 Flash-Lite | Gemma 4 26B A4B, Gemma 4 31B | yours |
+| Requests a minute, per model | 12 (15) | 27 (30) | `requests_per_minute` |
+| Input tokens a minute, per model | 200K (250K) | 14K (16K) | not paced |
+| Largest single request | 200K | 12K | no cap |
+| Requests a day, per model | stops at 475 (500) | stops at 13,680 (14,400) | `daily_request_budget` only |
+| Conversation memory sent | `max_history`, at most ~8K tokens | `max_history`, at most ~1.5K tokens | `max_history` |
+| Requests per reply | up to 5 | up to 3 | up to 5 |
+| List lengths (default / most) | 25 / 100 | 10 / 30 | 25 / 100 |
+| Time allowed per request / per reply | 60 s / 180 s | 90 s / 300 s | 60 s / 180 s |
+| Web search | no (see below) | no | Gemini 2.x and 1.5 only |
+
+The waiting-list door (`max_wait_seconds`), the queue of 30, the per-person cooldown and
+`daily_request_budget` apply to every profile; see [Quota protection](#quota-protection).
+
+**With Custom**, `model` is the primary and `fallback_models` a semicolon-separated list of backups,
+tried in order on any failure. Copy exact model IDs from Google AI Studio; limits and model IDs
+vary by account and change over time, and Google retires IDs (`gemini-2.5-flash-lite`, for
+instance, is already gone for new projects), so a stale fallback just adds a dead entry.
 
 **Web search caveat:** Gemini's Google Search grounding is free only on **Gemini 2.x** models
 (~1,500/day) — *not* on Gemini 3.x. Confirmed empirically against both `gemini-3.1-flash-lite` and
 `gemini-3.5-flash-lite`: plain chat calls succeed, but a grounded call immediately 429s on zero
-search-grounding quota. So with the default 3.x chat models, `allow_web_search` gracefully falls back
-to answering without
-search. Free web search realistically isn't available alongside the high-throughput 3.x chat models.
+search-grounding quota. So with either built-in profile, `allow_web_search` gracefully falls back
+to answering without search. Free web search realistically isn't available alongside the
+high-throughput free models; a Custom profile with a Gemini 2.x model is the way to get it.
 
 ### Data exposure (off by default)
 
@@ -157,12 +199,13 @@ launch (they are *never* listed, toggle or not) or leave this off.
 
 ### Quota protection
 
-Three settings, in the **Quota protection** section of the admin panel, control how hard the bot is
-allowed to lean on your API key. What it has actually spent is visible under **Daily usage**.
+The profile sets the per-model pacing and the daily stop (see [Profiles](#profiles)); the
+settings in the **Quota protection** section of the admin panel add to them. What the bot has
+actually spent, in requests and in input and output tokens, is visible under **Daily usage**.
 
-**`requests_per_minute`** (default 12) spaces out the actual Gemini API calls across every server
-this bot is in. Keep it just under your model's real per-minute quota (the free tier is 15/min);
-raise it on a paid plan.
+**Request pacing** spaces out the actual API calls across every server this bot is in: 12 a minute
+per model on Gemini, 27 on Gemma, `requests_per_minute` (default 12) on Custom. On Custom, keep it
+just under your model's real per-minute quota, and raise it on a paid plan.
 
 **It counts API requests, not replies.** A reply costs one request, plus one more for every round of
 tool use — so a reply that looks something up in your data typically costs 2, and a question that
@@ -172,7 +215,31 @@ minute. Budget for the requests, not the conversations.
 It is also **per model**. The free tier meters each model ID separately, so a primary plus one
 fallback is two independent 15/min buckets rather than one. The bot prefers your primary and only
 spills over to a fallback when the primary's bucket is actually busy — so a quiet instance always
-gets your best model, and a busy one gets an answer instead of a wait.
+gets your best model, and a busy one gets an answer instead of a wait. A model that answers with a
+per-minute 429 anyway (something else is using the same key, say) is left alone for as long as the
+error asks, up to a minute, so the next turn goes to the other model.
+
+**Token pacing** (Gemini and Gemma) counts the input tokens sent to each model in the last minute,
+and holds a request until it fits under the profile's pace. Each request is sized before it is sent,
+from an estimate that counts digits one by one (Gemma's tokenizer gives every digit its own token),
+and the count Google reports afterwards corrects the estimate as the bot runs. A lookup whose result
+would push the next request past the profile's largest-request cap is cut short to fit, keeping its
+first rows (the list is already sorted by what was asked) and telling the AI how many were left out.
+On Gemma, which re-sends the whole conversation on each lookup, this is what keeps a "list all my
+cards" from turning into a request the free tier can never accept.
+
+**The waiting-list door: `max_wait_seconds`** (default 60). Replies are made one at a time, so a busy
+moment builds a line, and on a free key the line moves at the pace of the quota. Without a limit,
+the twentieth person waits minutes for "what's my best attack card?". The bot estimates how long a
+new message would wait (turns ahead of it, times how long a turn is taking: measured, or what the
+request and token pacing allow, whichever is slower) and, past this many seconds, turns it away:
+a ⏳ on a mention, a quiet note on `/chat`. That doesn't use up the person's cooldown, so they can
+try again as soon as the line is shorter. 0 turns the door off; the queue of 30 still applies.
+
+**The daily stop** (Gemini and Gemma) stops sending to a model once it has made the profile's
+number of requests today: 475 on Gemini and 13,680 on Gemma, 95% of Google's daily limit, leaving
+room for anything else on the key. The other model carries on; when both have stopped, the bot
+answers with its "back tomorrow" line until Pacific midnight.
 
 **Daily exhaustion is handled separately**, because it's a different problem: a model that has spent
 its ~500-a-day allowance will keep saying so until the quota resets, and no amount of pacing helps.
@@ -217,7 +284,8 @@ in a day, replying with a friendly "back tomorrow" line rather than failing. The
 the database, so it survives a restart, and it resets at midnight US Pacific — the same moment
 Google's free daily quotas do. Set it if you'd rather the bot go quiet on its own terms than have
 every request start failing mid-conversation when the real quota runs out. The free tier gives
-roughly 500 requests/day *per model*, so a primary and a fallback is ~1,000.
+roughly 500 requests/day *per Flash-Lite model*, so a primary and a fallback is ~1,000; the built-in
+profiles already stop each model a little short of its own limit.
 
 The budget is checked when a turn actually starts, not when the message arrives, so messages that
 were waiting in the queue when the budget ran out get the "back tomorrow" line instead of all
@@ -239,6 +307,15 @@ SQLite database and a fake Gemini, so no bot, key or network is needed:
 ```
 uv run --group dev pytest
 ```
+
+Two scripts check the caps against reality:
+
+- `scripts/measure_tokens.py` runs the real client under each built-in profile against a dummy
+  world, and prints the input tokens of every request it would send, by aichat's estimate and, given
+  Gemma 4's tokenizer files, by the real count.
+- `scripts/live_check.py` sends a few requests per built-in model with your own key
+  (`GEMINI_API_KEY=...`), and reports Google's token counts next to the estimate, whether the model
+  sends thinking text back, and whether it calls the tools properly.
 
 ## License
 
