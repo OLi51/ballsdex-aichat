@@ -85,8 +85,8 @@ new; anything that needs a settings change or a migration is called out in the r
 **1.6.0 adds profiles** (see [Profiles](#profiles)). Its migration puts a settings row that was
 still on 1.5.1's defaults (the two Flash-Lite models at 12 a minute) on the built-in **Gemini**
 profile, which uses the same models and adds the new caps. A row you had changed goes on **Custom**,
-which keeps your models and rate exactly as they were. Either way, nothing changes until you pick a
-different profile.
+which keeps your models and rate exactly as they were. Either way the new waiting-list door is on at
+60 seconds; set `max_wait_seconds` to 0 to queue without limit, as 1.5.1 did.
 
 **1.5.1 renamed the Python distribution** from `ballsdex-aichat` to `aichat`, so it matches
 `path = "aichat"` (the package index builds its install snippet from that name). The repository,
