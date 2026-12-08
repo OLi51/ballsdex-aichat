@@ -15,7 +15,7 @@ through function calling, so it answers from your bot's real data instead of mak
 - **Knows how your bot works** — your bot's own slash commands, with Discord's descriptions, are a
   lookup it can always use (staff commands are left out), and the `facts` box holds whatever else it
   should know: how your currency is earned, server rules, this week's event. Without them a model
-  guesses, and gets it wrong. It replies in the language it's spoken to in.
+  guesses, and gets it wrong.
 - **Reads live game data** — the speaker's own collection is always available (it can never read
   anyone else's), at two levels of detail the AI picks between:
   - *Overview* — one entry per kind of collectible, with how many copies, rarity, attack/health and
@@ -101,7 +101,7 @@ column on stored replies, so nothing changes until you fill `facts` in. Each tur
 line saying which model answered (see [The log](#the-log)); a model that keeps failing on Google's
 side is set aside for longer each time; a local Gemma 4 is asked not to reason, and a local model on
 your own machine is loaded when the bot starts. The AI can look up your bot's slash commands, and is
-told to reply in the language it's spoken to in and not to make up how your game works.
+told to join in with off-topic chat and not to make up how your game works.
 
 **1.8.0 adds local models** (see [Local models](#local-models-off-by-default)). Its migration adds
 the *Local model* settings with `local_mode` **off**, so nothing changes until you turn it on. It

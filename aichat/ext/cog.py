@@ -150,10 +150,11 @@ def _build_system_prompt(personality: str, speaker: str | None = None, facts: st
       say "countryball" — otherwise the AI would introduce itself with the wrong collectible.
     - A behavioral guard tells the AI not to over-play its "I'm just a collector bot" identity
       or hide behind it to refuse ordinary requests.
-    - 1.9.0, from the first tests with a small local model: it answered a Hungarian question in
-      English, turned down a guessing game to talk about collections instead, and made up how the
-      currency is earned. So: reply in the speaker's language, join in, and don't invent the game's
-      rules, with the owner's `facts` (pinned facts) as the one place they're written down.
+    - 1.9.0, from the first tests with a small local model: it turned down a guessing game to talk
+      about collections instead, and made up how the currency is earned. So: join in, and don't
+      invent the game's rules, with the owner's `facts` (pinned facts) as the one place they're
+      written down. Kept short, since a 4K-context model pays for every line on every turn. No
+      language rule: the model answers in the language the chat is in, which is what owners want.
     - `speaker` names who sent the message being answered. A channel's history mixes several people,
       while the "my collection" tools only ever read the current speaker's data — without being told
       who that is, the model would happily answer Bob's "what's my rarest?" from Alice's answer a
@@ -185,24 +186,16 @@ def _build_system_prompt(personality: str, speaker: str | None = None, facts: st
         "limitations. Keep replies concise and in character."
     )
 
-    parts.append(
-        "Join in with games, jokes and off-topic chat the way a friend would. Your lookups are there for "
-        "when someone asks about the game, not a reason to steer every conversation back to it."
-    )
-
-    parts.append(
-        "Always reply in the language of the latest message, the one you are answering, even if earlier "
-        "messages or these instructions are in another language."
-    )
+    parts.append("Join in with games and off-topic chat; don't steer every talk back to the game.")
 
     # The currency only when the game has one, as with the balance lookup (tools.build_tools).
     things = collectibles
     if settings.currency_enabled:
         things += f" or {settings.currency_plural or 'currency'}"
+    sources = "the owner's facts below and your lookups" if facts.strip() else "your lookups"
     parts.append(
-        f"Never make up how {bot_name} works: how to get {things}, which commands exist, "
-        "events or rules. Go by the owner's facts, if any are given below, and your lookups; if they "
-        "don't say, say you're not sure."
+        f"Never make up how {bot_name} works (how to get {things}, commands, events, rules). "
+        f"Go by {sources}; if they don't say, say you're not sure."
     )
 
     # The personality field has a model-level default, but guard against it being blanked out.
@@ -213,8 +206,8 @@ def _build_system_prompt(personality: str, speaker: str | None = None, facts: st
 
     if facts.strip():
         parts.append(
-            "--- Facts about this bot and server (set by the bot owner; trust these over anything you "
-            "assume) ---\n" + facts.strip()
+            "--- Facts about this bot and server (set by the bot owner; trust these over your guesses) "
+            "---\n" + facts.strip()
         )
 
     if speaker:

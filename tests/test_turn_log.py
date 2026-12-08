@@ -243,22 +243,26 @@ async def test_a_failed_warm_up_is_only_noted(servers, caplog):
 # ---------------- what the model is told ----------------
 
 
-async def test_the_owners_facts_and_the_language_rule_go_in_the_system_prompt():
+async def test_the_owners_facts_go_in_the_system_prompt():
     cog = await make_cog(facts="Coins come from /daily. Catching pays nothing.")
     gemini = install_gemini(lambda *a: FakeResponse(text="hi"))
-    await say(cog, ALICE, "mennyi pénzem van?")
+    await say(cog, ALICE, "how do I get coins?")
     prompt = gemini.requests[0][2].system_instruction
     assert "Facts about this bot and server" in prompt
     assert prompt.index("Coins come from /daily. Catching pays nothing.") < prompt.index("--- This turn ---")
-    assert "reply in the language of the latest message" in prompt
     assert "Never make up how TestDex works" in prompt
+    assert "Go by the owner's facts below and your lookups" in prompt
     assert "Join in with games" in prompt
+    # The model answers in the chat's own language; nothing tells it which.
+    assert "in the language" not in prompt
     cog.cog_unload()
 
     cog = await make_cog()
     gemini = install_gemini(lambda *a: FakeResponse(text="hi"))
     await say(cog, ALICE, "hello")
-    assert "Facts about this bot" not in gemini.requests[0][2].system_instruction
+    prompt = gemini.requests[0][2].system_instruction
+    assert "Facts about this bot" not in prompt
+    assert "Go by your lookups;" in prompt
     cog.cog_unload()
 
 
