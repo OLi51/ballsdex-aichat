@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import functools
 import logging
 import math
 import re
@@ -61,6 +62,16 @@ NO_PINGS = discord.AllowedMentions.none()
 # Old turn records are deleted at most this often, in seconds.
 PRUNE_EVERY = 3600.0
 
+# 2.0.0, replies: the IDs of this many of aichat's latest messages are remembered, so a reply to one
+# is answered without a ping, and a reply to any other message of the bot's (a spawn, a catch) isn't.
+SENT_KEPT = 5_000
+# How much of the message being replied to goes with the turn, when it isn't the bot's latest reply.
+QUOTE_CHARS = 300
+
+# 2.0.0, plain DMs: how long after loading aichat waits before reconnecting to Discord with the DM
+# messages intent, so the bot's own start (loading packages, syncing commands) is over by then.
+DM_RECONNECT_DELAY = 10.0
+
 _MENTION_RE = re.compile(r"<(@[!&]?|#)(\d{15,21})>")
 
 
@@ -91,6 +102,22 @@ def _readable(
         return f"#{channel_name(ident) or 'a channel'}"
 
     return _MENTION_RE.sub(replace, text).strip()
+
+
+def _message_text(message: discord.Message, bot_id: int) -> str:
+    """A message's text, its mentions as the names people see (_readable)."""
+    users = {u.id: u.display_name for u in getattr(message, "mentions", [])}
+    roles = {r.id: r.name for r in getattr(message, "role_mentions", [])}
+    channels = {c.id: getattr(c, "name", None) for c in getattr(message, "channel_mentions", [])}
+    return _readable(
+        message.content or "", bot_id=bot_id, user_name=users.get, role_name=roles.get, channel_name=channels.get
+    )
+
+
+def _replied_to(message: discord.Message) -> discord.Message | None:
+    """The message this one replies to, when Discord sent it along (not when it was deleted)."""
+    resolved = getattr(getattr(message, "reference", None), "resolved", None)
+    return resolved if resolved is not None and hasattr(resolved, "author") else None
 
 
 _SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s")
@@ -253,16 +280,19 @@ def _build_system_prompt(personality: str, speaker: str | None = None, facts: st
     return "\n\n".join(parts)
 
 
-async def _send_reply(send: Callable[..., Awaitable], text: str, attachment_path: Path | None = None):
+async def _send_reply(send: Callable[..., Awaitable], text: str, attachment_path: Path | None = None) -> list:
+    """Send the reply, in as many messages as it takes; the messages sent, as `send` returns them."""
     # pagify() (not a hand-rolled fixed-size slicer) breaks on line boundaries where possible, and
     # still escapes mass mentions as a second line of defence behind NO_PINGS. It yields nothing for
     # empty/whitespace-only text (it strips before checking), so fall back to a placeholder rather
     # than silently sending nothing.
     chunks = list(pagify(text)) or ["(empty response)"]
     file = discord.File(attachment_path) if attachment_path and attachment_path.exists() else None
+    sent = []
     for i, chunk in enumerate(chunks):
         kwargs = {"file": file} if file and i == len(chunks) - 1 else {}
-        await send(chunk, allowed_mentions=NO_PINGS, **kwargs)
+        sent.append(await send(chunk, allowed_mentions=NO_PINGS, **kwargs))
+    return [m for m in sent if m is not None]
 
 
 async def _facts() -> tuple[str, list[dict]]:
@@ -381,6 +411,13 @@ class AIChat(commands.Cog):
         self._turns = 0
         # When old turn records were last deleted (time.monotonic()).
         self._pruned_at = float("-inf")
+        # aichat's latest messages, by ID (insertion-ordered, at most SENT_KEPT), and its latest in each
+        # channel: a reply to one of them is a reply to the AI.
+        self._sent: dict[int, None] = {}
+        self._last_sent: dict[int, int] = {}
+        # Plain DMs: the one reconnect that adds the DM messages intent, and how that went.
+        self._dm_task: asyncio.Task | None = None
+        self.dm_status = "not needed"
 
     def queue(self, name: str) -> GeminiQueue:
         queue = self._queues.get(name)
@@ -407,6 +444,7 @@ class AIChat(commands.Cog):
         config = await AIChatSettings.objects.afirst()
         if not config or not config.enabled:
             return
+        self._want_dm_intent(config)
         route = await load_chat_route(config)
         if route is None:
             return
@@ -417,8 +455,64 @@ class AIChat(commands.Cog):
     def cog_unload(self):
         for queue in self._queues.values():
             queue.stop()
-        if self._warm_task is not None:
-            self._warm_task.cancel()
+        for task in (self._warm_task, self._dm_task):
+            if task is not None:
+                task.cancel()
+
+    def _want_dm_intent(self, config: AIChatSettings):
+        """
+        Plain DMs (2.0.0) need the DM messages intent, which Ballsdex doesn't ask Discord for: without
+        it, Discord never sends the bot a DM, so on_message never sees one. Packages load after the bot
+        has connected, so the intent is added to the connection's own and each shard reconnects once,
+        which sends Discord the new intents (a fresh IDENTIFY). Ballsdex's on_ready returns early on a
+        reconnect. Done once per start, and only when the settings want plain DMs.
+        """
+        if config.dm_mode != AIChatSettings.DMs.PLAIN or self._dm_task is not None:
+            return
+        intents = getattr(getattr(self.bot, "_connection", None), "_intents", None)
+        if intents is None:
+            return
+        if intents.dm_messages:
+            self.dm_status = "received"
+            return
+        self.dm_status = "reconnecting"
+        self._dm_task = asyncio.create_task(self._reconnect_for_dms(intents))
+
+    async def _reconnect_for_dms(self, intents: discord.Intents):
+        await asyncio.sleep(DM_RECONNECT_DELAY)
+        shards = getattr(self.bot, "shards", None)
+        if not shards:
+            self.dm_status = "not received: this bot can't be reconnected from a package"
+            log.warning(
+                "Plain DMs need the DM messages intent, and this bot can't reconnect to add it; set "
+                "dm_messages=True in the bot's intents, or answer DMs through /chat only"
+            )
+            return
+        intents.dm_messages = True
+        log.info("Reconnecting to Discord once, with the DM messages intent, so plain DMs reach the bot")
+        try:
+            for shard in list(shards.values()):
+                await shard.reconnect()
+        except Exception as e:
+            self.dm_status = f"not received: the reconnect failed ({e!r})"
+            log.warning(f"Couldn't reconnect for plain DMs; discord.py will reconnect on its own: {e!r}")
+            return
+        self.dm_status = "received"
+        log.info("Reconnected: plain DMs now reach the bot")
+
+    def _remember_sent(self, channel_id: int, messages: list):
+        for message in messages:
+            message_id = getattr(message, "id", None)
+            if message_id is None:
+                continue
+            self._sent[message_id] = None
+            self._last_sent[channel_id] = message_id
+        while len(self._sent) > SENT_KEPT:
+            del self._sent[next(iter(self._sent))]
+
+    def _is_ours(self, message) -> bool:
+        """Whether a message is one of aichat's own replies."""
+        return message is not None and message.id in self._sent
 
     async def _warm_up(self, lanes: list[Lane]):
         done: set[str] = set()
@@ -513,6 +607,7 @@ class AIChat(commands.Cog):
         if not config or not config.enabled:
             return None
         self._turns += 1
+        self._want_dm_intent(config)
         route = await load_chat_route(config, self._turns)
         if route is None:
             return None
@@ -772,7 +867,7 @@ class AIChat(commands.Cog):
         else:
             outcome = Turn.Outcome.GAVE_UP if reply == FALLBACK_REPLY else Turn.Outcome.DONE
         try:
-            await _send_reply(send, reply, attachment_path)
+            self._remember_sent(turn.channel_id, await _send_reply(send, reply, attachment_path))
         finally:
             await self._record(config, turn, outcome, time.monotonic() - started)
 
@@ -809,23 +904,24 @@ class AIChat(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
+        """
+        A mention, a reply to one of aichat's messages (2.0.0: even without a ping), or a DM.
+
+        A reply that isn't to the bot's latest message carries what it replies to, briefly, so the
+        model knows which message is meant: the bot's own older reply, or someone else's message.
+        """
         if message.author.bot or not self.bot.user:
             return
+        bot_id = self.bot.user.id
 
         is_dm = message.guild is None
-        if not is_dm and self.bot.user not in message.mentions:
+        replied = _replied_to(message)
+        mentioned = self.bot.user in message.mentions
+        to_us = self._is_ours(replied)
+        if not is_dm and not mentioned and not to_us:
             return
 
-        users = {u.id: u.display_name for u in message.mentions}
-        roles = {r.id: r.name for r in message.role_mentions}
-        channels = {c.id: getattr(c, "name", None) for c in message.channel_mentions}
-        text = _readable(
-            message.content,
-            bot_id=self.bot.user.id,
-            user_name=users.get,
-            role_name=roles.get,
-            channel_name=channels.get,
-        )
+        text = _message_text(message, bot_id)
         if not text:
             return
 
@@ -833,6 +929,11 @@ class AIChat(commands.Cog):
         if not got:
             return
         config, route = got
+        if is_dm:
+            if config.dm_mode != AIChatSettings.DMs.PLAIN:
+                return
+        elif not ((mentioned and config.answer_mentions) or (to_us and config.answer_replies)):
+            return
         # The channel whitelist only restricts server channels; DMs are always allowed (the user
         # explicitly chose to message the bot directly). Checked before the cooldown: a message the
         # bot ignores must neither get a reaction nor use up the person's cooldown.
@@ -848,9 +949,18 @@ class AIChat(commands.Cog):
                 pass
             return
 
+        if replied is not None and replied.id != self._last_sent.get(message.channel.id):
+            quoted = " ".join(_message_text(replied, bot_id).split())
+            if quoted:
+                if len(quoted) > QUOTE_CHARS:
+                    quoted = quoted[: QUOTE_CHARS - 1].rstrip() + "…"
+                whose = "your earlier message" if replied.author.id == bot_id else replied.author.display_name
+                text = f'(replying to {whose}: "{quoted}")\n{text}'
+
+        way_in = "dm" if is_dm else "reply" if to_us else "mention"
         turn = _Turn(
             message.channel.id, message.author.id, message.author.display_name, text,
-            way_in="dm" if is_dm else "mention", guild_id=message.guild.id if message.guild else None,
+            way_in=way_in, guild_id=message.guild.id if message.guild else None,
         )
         try:
             await self._converse(config, route, turn, message.channel.send, message.channel.typing)
@@ -886,6 +996,9 @@ class AIChat(commands.Cog):
         # guild_id, not guild: when the bot isn't in the server where the command was used,
         # `guild` is None there too, and that must not count as a DM that skips the whitelist.
         is_dm = interaction.guild_id is None
+        if is_dm and config.dm_mode == AIChatSettings.DMs.OFF:
+            await refuse("I don't chat in DMs, only on servers.")
+            return
         if not is_dm and config.allowed_channels and interaction.channel_id not in config.allowed_channels:
             await refuse("I can't chat in this channel.")
             return
@@ -918,7 +1031,10 @@ class AIChat(commands.Cog):
         )
         try:
             await interaction.response.defer(thinking=True)
-            await self._converse(config, route, turn, interaction.followup.send, contextlib.nullcontext)
+            # wait=True: a followup returns the message it sent only when asked to, and a reply to it
+            # is a reply to the AI.
+            send = functools.partial(interaction.followup.send, wait=True)
+            await self._converse(config, route, turn, send, contextlib.nullcontext)
         finally:
             self._release(interaction.user.id)
 
