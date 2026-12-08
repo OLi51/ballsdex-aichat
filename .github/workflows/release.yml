@@ -1,0 +1,78 @@
+# Tags and releases whatever version main says, once.
+#
+# The Ballsdex package index lists a version only once a tag named after pyproject.toml's version
+# exists, and drops the package while main's version has no tag. The README's install line points
+# at that tag too. So on every push to main this runs the tests and, if they pass and no tag has
+# main's version yet, tags the pushed commit. If release-notes/<version>.md exists and there is no
+# release yet, it publishes one from that file: a first line "# <title>" is the title, the rest the
+# notes. Pushing a version bump to main is therefore the release.
+name: Tag and release
+
+on:
+  push:
+    branches: [main]
+  # Re-runs the same steps, for a notes file added after the version was already tagged.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Run the tests
+        run: uv run --group dev pytest -q
+
+      - name: Read the version
+        id: version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-]?[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::pyproject.toml's version '$version' doesn't look like a release number."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Tag it
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" > /dev/null; then
+            echo "$VERSION is already tagged."
+          else
+            git tag "$VERSION" "$GITHUB_SHA"
+            git push origin "refs/tags/$VERSION"
+            echo "Tagged $GITHUB_SHA as $VERSION."
+          fi
+
+      - name: Release it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          notes="release-notes/$VERSION.md"
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            echo "$VERSION is already released."
+          elif [ ! -f "$notes" ]; then
+            echo "::warning::$VERSION is tagged but has no release: add $notes, then run this workflow again from the Actions tab."
+          else
+            first=$(head -n 1 "$notes")
+            if [[ "$first" == "# "* ]]; then
+              title="${first#\# }"
+              tail -n +2 "$notes" | sed '/./,$!d' > "$RUNNER_TEMP/notes.md"
+            else
+              title="v$VERSION"
+              cp "$notes" "$RUNNER_TEMP/notes.md"
+            fi
+            gh release create "$VERSION" --verify-tag --title "$title" --notes-file "$RUNNER_TEMP/notes.md"
+          fi

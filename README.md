@@ -317,6 +317,18 @@ Two scripts check the caps against reality:
   (`GEMINI_API_KEY=...`), and reports Google's token counts next to the estimate, whether the model
   sends thinking text back, and whether it calls the tools properly.
 
+### Releasing
+
+A version bump that reaches `main` is the release. On every push to `main`,
+`.github/workflows/release.yml` runs the tests and, if they pass and no tag has `pyproject.toml`'s
+version yet, tags that commit with it (`1.6.1`, no `v`). If `release-notes/<version>.md` exists, it
+also publishes the GitHub release from that file, with its first line (`# <title>`) as the title.
+A version that is already tagged is left alone, so later pushes to `main` release nothing.
+
+So to release: bump `version`, write `release-notes/<version>.md`, and merge to `main`. The tag
+follows within a few minutes, and the package index lists it at its next run. Forgot the notes?
+Add the file, then run the workflow again from the Actions tab.
+
 ## License
 
 MIT, see `LICENSE`.
