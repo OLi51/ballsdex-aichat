@@ -31,6 +31,7 @@ from aichat.ext.client import SET_ASIDE_STEPS, ChainFailedError, TurnUsage, run_
 from aichat.ext.cog import _command_rows
 from aichat.ext.gemini_queue import ModelLimiters
 from aichat.ext.local import is_own_server
+from aichat.ext.tools import ToolContext, list_bot_commands
 from aichat.models import ChatMessage
 
 ALICE = FakeUser(1, "alice")
@@ -123,6 +124,30 @@ async def test_a_search_attempt_is_named_as_one():
     )
     assert usage.failed == [(f"{model} +search", "400")]
     assert usage.answered_by == model
+
+
+async def test_an_empty_reply_is_asked_again_once(caplog):
+    cog = await make_cog()
+    replies = iter([FakeResponse(text=None), FakeResponse(text="You have 0 carrots.")])
+    gemini = install_gemini(lambda *a: next(replies))
+    channel = FakeChannel()
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await say(cog, ALICE, "i mean currency", channel)
+    assert channel.texts == ["You have 0 carrots."]
+    assert len(gemini.requests) == 2
+    [line] = _turn_lines(caplog)
+    assert "done in" in line.getMessage()
+    assert "2 requests (1 came back empty)" in line.getMessage()
+    cog.cog_unload()
+
+
+async def test_a_model_that_keeps_replying_empty_is_asked_again_only_once():
+    gemini = install_gemini(lambda *a: FakeResponse(text=None))
+    usage = TurnUsage()
+    reply = await run_chat(api_key="k", models=["primary"], system_prompt="", history=_hi(), discord_id=1, usage=usage)
+    assert reply[0] == client_mod.FALLBACK_REPLY
+    assert len(gemini.requests) == 2
+    assert usage.empty == 2
 
 
 async def test_automatic_function_calling_is_off():
@@ -253,6 +278,7 @@ async def test_the_owners_facts_go_in_the_system_prompt():
     assert "Never make up how TestDex works" in prompt
     assert "Go by the owner's facts below and your lookups" in prompt
     assert "Join in with games" in prompt
+    assert "use it now instead of saying you will" in prompt
     # The model answers in the chat's own language; nothing tells it which.
     assert "in the language" not in prompt
     cog.cog_unload()
@@ -298,13 +324,40 @@ def _tree():
     return FakeTree([melodies, admin, hidden, _command("daily", "Claim your daily coins")])
 
 
-def test_the_command_list_leaves_out_staff_commands():
-    assert _command_rows(type("Bot", (), {"tree": _tree()})()) == [
+def _bot(tree):
+    return type("Bot", (), {"tree": tree})()
+
+
+async def test_the_command_list_leaves_out_staff_commands():
+    assert await _command_rows(_bot(_tree())) == [
         {"command": "/daily", "description": "Claim your daily coins"},
         {"command": "/melodies give", "description": "Give a melody to someone"},
         {"command": "/melodies list", "description": "List your melodies"},
     ]
-    assert _command_rows(object()) == []
+    assert await _command_rows(object()) == []
+
+
+class Renamer(app_commands.Translator):
+    """Ballsdex-style: renames the collectible wherever a member would see it."""
+
+    async def translate(self, string, locale, context):
+        return string.message.replace("countryball", "melody")
+
+
+async def test_the_command_list_is_shown_as_members_see_it_first_sentence_only():
+    tree = FakeTree([_command("info", "Show a countryball's stats. Rarity, attack and health too.")])
+    tree.translator = Renamer()
+    assert await _command_rows(_bot(tree)) == [{"command": "/info", "description": "Show a melody's stats."}]
+
+
+async def test_a_long_command_list_comes_as_names_only():
+    rows = [{"command": f"/c{i:02}", "description": "Does a thing"} for i in range(30)]
+    ctx = ToolContext(discord_id=1, commands=rows)
+    result = await list_bot_commands(ctx)
+    assert result["results"][:2] == ["/c00", "/c01"] and result["count"] == 30
+    assert "Search with a word" in result["note"]
+    result = await list_bot_commands(ctx, search="c01")
+    assert result == {"results": ["/c01: Does a thing"], "count": 1}
 
 
 async def test_the_model_can_look_up_the_bots_commands():
@@ -321,7 +374,7 @@ async def test_the_model_can_look_up_the_bots_commands():
     offered = {d.name for d in gemini.requests[0][2].tools[0].function_declarations}
     assert "list_bot_commands" in offered
     result = gemini.requests[1][1][-1].parts[0].function_response.response
-    assert result == {"results": [{"command": "/daily", "description": "Claim your daily coins"}], "count": 1}
+    assert result == {"results": ["/daily: Claim your daily coins"], "count": 1}
     assert channel.texts == ["Use /daily."]
     cog.cog_unload()
 

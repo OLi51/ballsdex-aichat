@@ -101,6 +101,8 @@ COLLECTION_SORTS = {
     "toughest": "-ball__health",
 }
 MAX_COLLECTION_ROWS = 100
+# list_bot_commands describes this many commands at most; a longer list is names only.
+COMMANDS_WITH_DESCRIPTIONS = 15
 # search_collectibles lists the whole game, not the speaker's own: shorter lists suit it.
 SEARCH_ROWS = (15, 25)
 
@@ -338,6 +340,10 @@ async def list_bot_commands(ctx: ToolContext, search: str | None = None) -> dict
     Asked "how do I earn more?", a model with no facts about the game made up quests and rewards
     for catching. The command list is what the bot can actually do, and it's public: Discord shows
     it to anyone who types a slash. Staff-only commands are left out by the cog.
+
+    One line a command, "/name: what it does". A long list comes as names only: on a live bot the
+    whole list with descriptions was cut to fit a 4K-context model, and the model then talked about
+    commands it hadn't been shown.
     """
     rows = ctx.commands
     words = [w for w in (search or "").lower().split() if w]
@@ -345,7 +351,14 @@ async def list_bot_commands(ctx: ToolContext, search: str | None = None) -> dict
         found = [r for r in rows if any(w in f"{r['command']} {r['description']}".lower() for w in words)]
         # A search that finds nothing gets the whole list: the model's word may just not be the bot's.
         rows = found or rows
-    return {"results": rows, "count": len(rows)}
+    if len(rows) > COMMANDS_WITH_DESCRIPTIONS:
+        return {
+            "results": [r["command"] for r in rows],
+            "count": len(rows),
+            "note": "Names only. Search with a word, such as 'trade', to see what those commands do.",
+        }
+    lines = [f"{r['command']}: {r['description']}" if r["description"] else r["command"] for r in rows]
+    return {"results": lines, "count": len(rows)}
 
 
 async def list_special_events() -> dict:
@@ -506,13 +519,13 @@ _DECL_EVENTS = types.FunctionDeclaration(
 
 _DECL_COMMANDS = types.FunctionDeclaration(
     name="list_bot_commands",
-    description="The bot's slash commands and what each does. Use it when someone asks how to do "
-    "something with the bot (earn currency, catch, trade, see their collection) or what a command is, "
-    "instead of guessing.",
+    description="Your lookup of the bot's slash commands. It isn't a command itself, and players don't see "
+    "what it returns, so name the commands in your reply. Use it instead of guessing when someone asks "
+    "what commands there are or how to do something (earn currency, catch, trade, see their collection).",
     parameters_json_schema={
         "type": "object",
         "properties": {
-            "search": {"type": "string", "description": "Optional words to look for in names and descriptions."}
+            "search": {"type": "string", "description": "Optional words to look for, such as 'trade'."}
         },
     },
 )

@@ -509,10 +509,12 @@ Turn for bob (local) done in 9.1 s: answered by local:gemma4:e4b; 2 requests, lo
   that failed before it follow, each with why: the HTTP status (`503`, `429`, `429 daily`, `400`),
   `timeout`, `too large` (over the request cap) or the network error.
 - `requests` counts every request, the failed ones too; the tokens are Google's or the server's
-  own count where it gave one.
+  own count where it gave one. `(1 came back empty)`: a reply with neither text nor a lookup,
+  which is asked again once.
 - `lookups`: the tools the answering model called, in order; `(planned)` marks one lookup planning
   ran first.
-- `gave up` instead of `done`: every round was used up and the reply is the "tangled up" apology.
+- `gave up` instead of `done`: every round was used up, or the reply came back empty twice, and
+  the user got the "tangled up" apology.
 - When no model answers, the line is a warning, `failed` or `was cancelled (job timeout?)`, ending
   in `not answered (…)` with every failure. Then comes the usual reply about why, and with a local
   model, the line for its own try.

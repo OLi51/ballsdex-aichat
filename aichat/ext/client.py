@@ -79,6 +79,8 @@ class TurnUsage:
     failed: list[tuple[str, str]] = field(default_factory=list)
     lookups: list[str] = field(default_factory=list)
     plan: str | None = None
+    # Replies that came back with neither text nor a lookup, each asked again while rounds were left.
+    empty: int = 0
 
     def summary(self) -> str:
         """The turn in one line, for the log: who answered or that nobody did, then the cost."""
@@ -89,8 +91,9 @@ class TurnUsage:
             head = f"not answered ({failed or 'no model tried'})"
         lookups = ", ".join(self.lookups) or "none"
         plan = f", plan: {self.plan}" if self.plan else ""
+        empty = f" ({self.empty} came back empty)" if self.empty else ""
         return (
-            f"{head}; {self.requests} request{'' if self.requests == 1 else 's'}, lookups {lookups}, "
+            f"{head}; {self.requests} request{'' if self.requests == 1 else 's'}{empty}, lookups {lookups}, "
             f"{self.input_tokens:,} in / {self.output_tokens:,} out tokens{plan}"
         )
 
@@ -364,6 +367,7 @@ async def _run_once(
     contents = list(history)
     rounds = max(meter.profile.tool_rounds, 1)
     cap = meter.profile.max_request_tokens
+    asked_again = False
     for round_index in range(rounds):
         # Spend the last round answering rather than looking something else up. Without this,
         # a question that wants more lookups than we allow burns its final request on a tool
@@ -382,6 +386,14 @@ async def _run_once(
             client=client, model=model, config=round_config, contents=contents, meter=meter, with_tools=with_tools
         )
         calls = response.function_calls
+        if not calls and not response.text:
+            # Neither an answer nor a lookup. A small local model does this now and then (1.9.0
+            # test: after a balance lookup); asked the same again, it answers. Once only, since a
+            # reply blocked for safety would come back empty every time.
+            meter.usage.empty += 1
+            if not last_round and not asked_again:
+                asked_again = True
+                continue
         if not calls or last_round:
             return response.text or FALLBACK_REPLY, ctx.pending_attachment
 

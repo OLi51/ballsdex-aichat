@@ -97,17 +97,39 @@ def _readable(
     return _MENTION_RE.sub(replace, text).strip()
 
 
-def _command_rows(bot) -> list[dict]:
+_SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s")
+
+
+async def _command_rows(bot) -> list[dict]:
     """
     The bot's global slash commands for list_bot_commands: "/name sub" and Discord's description.
 
     Staff commands are left out: any command or group with default permissions set, which Discord
     hides from members without them ("0" means administrators only). So are server-specific
     commands, such as an admin server's, and context-menu commands.
+
+    Names and descriptions go through the tree's translator when it has one, as members see them:
+    Ballsdex's renames "countryball" to the bot's collectible, and a model shown "countryball" says
+    it. Descriptions keep their first sentence only, since the list has to fit a small model.
     """
     tree = getattr(bot, "tree", None)
     if tree is None:
         return []
+    translator = getattr(tree, "translator", None)
+    where = app_commands.TranslationContextLocation
+
+    async def shown(text: str, location, data) -> str:
+        if translator is None or not text:
+            return text
+        try:
+            context = app_commands.TranslationContext(location=location, data=data)
+            translated = await translator.translate(
+                app_commands.locale_str(text), discord.Locale.american_english, context
+            )
+        except Exception:
+            return text
+        return translated or text
+
     rows = []
     for command in tree.get_commands(type=discord.AppCommandType.chat_input):
         if getattr(command, "default_permissions", None) is not None:
@@ -117,8 +139,15 @@ def _command_rows(bot) -> list[dict]:
         else:
             leaves = [command]
         for leaf in leaves:
+            names, node = [], leaf
+            while node is not None:
+                group = isinstance(node, app_commands.Group)
+                names.append(await shown(node.name, where.group_name if group else where.command_name, node))
+                node = node.parent
             description = leaf.description if leaf.description not in ("", "…", "...") else ""
-            rows.append({"command": f"/{leaf.qualified_name}", "description": description})
+            description = await shown(description, where.command_description, leaf)
+            description = _SENTENCE_END_RE.split(" ".join(description.split()), maxsplit=1)[0]
+            rows.append({"command": "/" + " ".join(reversed(names)), "description": description})
     return sorted(rows, key=lambda r: r["command"])
 
 
@@ -195,7 +224,8 @@ def _build_system_prompt(personality: str, speaker: str | None = None, facts: st
     sources = "the owner's facts below and your lookups" if facts.strip() else "your lookups"
     parts.append(
         f"Never make up how {bot_name} works (how to get {things}, commands, events, rules). "
-        f"Go by {sources}; if they don't say, say you're not sure."
+        f"Go by {sources}; if they don't say, say you're not sure. When a lookup would help, use it "
+        "now instead of saying you will."
     )
 
     # The personality field has a model-level default, but guard against it being blanked out.
@@ -576,7 +606,7 @@ class AIChat(commands.Cog):
             on_usage=self.budget.record_tokens,
             usage=usage,
             decider=self.decider if config.decide_lookups else None,
-            bot_commands=_command_rows(self.bot),
+            bot_commands=await _command_rows(self.bot),
         )
 
     async def _ask_local(
@@ -618,7 +648,7 @@ class AIChat(commands.Cog):
             estimator=self.estimator,
             on_usage=self.budget.record_tokens,
             usage=usage,
-            bot_commands=_command_rows(self.bot),
+            bot_commands=await _command_rows(self.bot),
         )
 
     async def _ask_cloud(self, config: AIChatSettings, turn: _Turn) -> tuple[str, Path | None]:
