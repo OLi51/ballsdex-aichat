@@ -18,9 +18,18 @@ inside every free-tier limit. Nothing is stored. Run from the repository root:
     GEMINI_API_KEY=... uv run --group dev python scripts/live_check.py
     GEMINI_API_KEY=... uv run --group dev python scripts/live_check.py gemma-4-31b-it   # one model
     GEMINI_API_KEY=... uv run --group dev python scripts/live_check.py decide           # Decision only
+
+`local` checks a local model (or a hosted OpenAI-compatible gateway) instead, through the same
+client aichat uses, with the same three requests, then one as big as aichat will send for the
+given context size (default 8192), to see whether the server takes it whole. Set LOCAL_API_KEY
+if the server wants a key. No Google key is needed:
+
+    uv run --group dev python scripts/live_check.py local http://localhost:11434/v1 gemma4:e4b
+    uv run --group dev python scripts/live_check.py local http://localhost:11434/v1 gemma4:e4b 16384
 """
 
 import asyncio
+import logging
 import os
 import sys
 import tempfile
@@ -48,11 +57,16 @@ from aichat.ext.decide import (  # noqa: E402
     questions,
     read_plan,
 )
+from aichat.ext.local import REPLY_SHARE, LocalClient  # noqa: E402
 from aichat.ext.profiles import GEMINI_PROFILE, GEMMA_PROFILE  # noqa: E402
-from aichat.ext.quota import is_daily_quota_error  # noqa: E402
+from aichat.ext.quota import LOCAL_PREFIX, is_daily_quota_error  # noqa: E402
 from aichat.ext.tokens import request_tokens  # noqa: E402
 from aichat.ext.tools import build_tools  # noqa: E402
 from aichat.models import DEFAULT_PERSONALITY  # noqa: E402
+
+# Twice the text, taken whole, counts close to twice the tokens (a little under: the system prompt
+# and the request's own markers don't double).
+CUT_GROWTH = 1.8
 
 # Stands in for a real collection: the shape get_my_collection returns, with a few rows.
 FAKE_COLLECTION = {
@@ -149,7 +163,7 @@ def _usage(response) -> int | None:
     return getattr(getattr(response, "usage_metadata", None), "prompt_token_count", None)
 
 
-async def check(client: genai.Client, model: str):
+async def check(client: genai.Client | LocalClient, model: str):
     print(f"\n=== {model} ===")
     system = _build_system_prompt(DEFAULT_PERSONALITY, speaker="alice")
     decls, _ = build_tools(False, False, False, 10, 30)
@@ -204,7 +218,68 @@ async def check(client: genai.Client, model: str):
         print(f"    used the tool result: {'yes' if 'Germany' in text else 'NO (Germany is the strongest)'}")
 
 
+async def check_context(client: LocalClient, name: str, context: int):
+    """
+    Whether the server takes a request as big as aichat sends for this context size.
+
+    Ollama runs a model with a smaller context than most models allow unless OLLAMA_CONTEXT_LENGTH
+    says otherwise, and cuts a longer request down to fit without an error. The same text is sent at
+    half the size and at full size: taken whole, the second counts close to twice the first, whatever
+    the tokenizer; cut, it counts much less.
+    """
+    print(f"\n=== {name}: requests as big as local_context_tokens={context} allows ===")
+    system = "Answer with the single word OK."
+    line = "alice: the tide came in over the harbour wall again this evening, and the boats rocked."
+    full = int((context - context // REPLY_SHARE) * 0.9)
+    lines = 1
+    while request_tokens(system, [], [types.UserContent(parts=[types.Part.from_text(text=line)])] * lines) < full:
+        lines += 1
+    counts = []
+    for size in (lines // 2, lines):
+        body = {
+            "model": name,
+            "messages": [{"role": "system", "content": system}] + [{"role": "user", "content": line}] * size,
+            "stream": False,
+        }
+        estimate = request_tokens(system, [], [types.UserContent(parts=[types.Part.from_text(text=line)])] * size)
+        started = time.monotonic()
+        try:
+            data = await client._post(body)
+        except Exception as e:
+            print(f"  FAILED ({type(e).__name__}): {e}")
+            return
+        reported = (data.get("usage") or {}).get("prompt_tokens")
+        print(f"  about {estimate} tokens sent: {time.monotonic() - started:.1f}s, input tokens reported {reported}")
+        counts.append(reported)
+    half, whole = counts
+    if not half or not whole:
+        print("  The server reports no token counts, so this can't tell. aichat still works.")
+    elif whole < half * CUT_GROWTH:
+        print(f"  CUT: twice the text counted only {whole / half:.2f} times as much. The server's context is "
+              f"smaller than {context}: for Ollama, set OLLAMA_CONTEXT_LENGTH={context} on the Ollama server "
+              f"(or lower local_context_tokens).")
+    else:
+        print(f"  Taken whole: twice the text counted {whole / half:.2f} times as much.")
+
+
+async def check_local(args: list[str]):
+    if len(args) < 2:
+        sys.exit("usage: live_check.py local <base url> <model> [context tokens]")
+    base_url, name = args[0], args[1]
+    context = int(args[2]) if len(args) > 2 else 8192
+    logging.basicConfig(level=logging.WARNING, format="  %(message)s")
+    client = LocalClient(
+        base_url=base_url, api_key=os.environ.get("LOCAL_API_KEY", ""), timeout=300, context_tokens=context
+    )
+    print(f"Sending to {client.url}")
+    await check(client, LOCAL_PREFIX + name)
+    await check_context(client, name, context)
+
+
 async def main():
+    if sys.argv[1:2] == ["local"]:
+        await check_local(sys.argv[2:])
+        return
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         sys.exit("Set GEMINI_API_KEY to the key the bot uses.")

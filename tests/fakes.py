@@ -153,9 +153,10 @@ def decision(
     }
 
 
-class DecisionServer:
+class JsonServer:
     """
-    A local stand-in for the Decisions endpoint, reached through the real google-genai client.
+    A local HTTP server answering JSON POSTs: the Decisions endpoint, reached through the real
+    google-genai client, or an OpenAI-compatible chat server, reached through the real LocalClient.
 
     `script(n, body)` returns the response body (status 200), a (status, body) pair, or ("hang",
     seconds). Every request is kept as (path, headers, JSON body), so a test sees exactly what the
@@ -204,6 +205,9 @@ class DecisionServer:
         self.httpd.server_close()
 
 
+DecisionServer = JsonServer
+
+
 def quota_error(per_day: bool):
     quota = "PerDay" if per_day else "PerMinute"
     return {
@@ -220,6 +224,30 @@ def quota_error(per_day: bool):
             ],
         }
     }
+
+
+# ---------------- OpenAI-compatible server (the local model) ----------------
+
+
+def completion(text=None, calls=(), usage=None):
+    """
+    A chat completion as an OpenAI-compatible server sends it. `calls` are (id, name, arguments),
+    arguments as the JSON string servers send; `usage` = (prompt, completion) tokens.
+    """
+    message = {"role": "assistant", "content": text}
+    if calls:
+        message["tool_calls"] = [
+            {"id": id, "type": "function", "function": {"name": name, "arguments": arguments}}
+            for id, name, arguments in calls
+        ]
+    out = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if calls else "stop"}],
+    }
+    if usage is not None:
+        out["usage"] = {"prompt_tokens": usage[0], "completion_tokens": usage[1], "total_tokens": sum(usage)}
+    return out
 
 
 # ---------------- Discord ----------------

@@ -149,8 +149,14 @@ class UserCooldown:
 
 
 # Models whose requests are recorded in Daily usage but don't count against daily_request_budget,
-# which is about the chat models: Gemini Decision 1 (decide.py) has a quota of its own.
+# which is about Google's chat models: Gemini Decision 1 (decide.py) has a quota of its own, and a
+# local model (local.py, recorded as "local:<name>") has none.
 UNMETERED_MODELS = frozenset({"gemini-decision-1"})
+LOCAL_PREFIX = "local:"
+
+
+def is_unmetered(model: str) -> bool:
+    return model in UNMETERED_MODELS or model.startswith(LOCAL_PREFIX)
 
 
 class DailyBudget:
@@ -191,7 +197,7 @@ class DailyBudget:
         """Reconcile the cached total with the database, handling the day rollover."""
         day = quota_day()
         rows = [row async for row in DailyUsage.objects.filter(date=day).values("requests", "model", "exhausted")]
-        total = sum(r["requests"] for r in rows if r["model"] not in UNMETERED_MODELS)
+        total = sum(r["requests"] for r in rows if not is_unmetered(r["model"]))
         async with self._lock:
             self._day = day
             self._count = total
@@ -281,7 +287,7 @@ class DailyBudget:
                 self._day = day
                 self._count = 0
                 self._per_model = {}
-            if model not in UNMETERED_MODELS:
+            if not is_unmetered(model):
                 self._count += 1
             self._per_model[model] = self._per_model.get(model, 0) + 1
         try:

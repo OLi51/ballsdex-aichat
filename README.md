@@ -1,7 +1,7 @@
 # ballsdex-aichat
 
 A chat companion for [Ballsdex](https://github.com/Ballsdex-Team/BallsDex-DiscordBot) v3, powered by
-Google's Gemini API. Mention the bot or DM it to talk, or use `/chat`. It's not a dumb chatbot — it can
+Google's Gemini API, a model on your own machine, or both. Mention the bot or DM it to talk, or use `/chat`. It's not a dumb chatbot — it can
 look up the player's own collection (and, if you allow it, collectible stats, search, and artwork)
 through function calling, so it answers from your bot's real data instead of making things up.
 
@@ -34,6 +34,10 @@ through function calling, so it answers from your bot's real data instead of mak
 - **Lookup planning (optional, off by default)** — Google's Gemini Decision 1, which has its own free
   quota, can pick the lookup a message needs before the chat model runs, so a balance or collection
   question takes one chat request instead of two. See [Lookup planning](#lookup-planning-off-by-default).
+- **Local models (optional, off by default)** — a model on your own machine, through Ollama,
+  LM Studio, llama.cpp or vLLM, can answer whatever Google can't (a spent quota, an error, a long
+  line), or answer first and leave Google the overflow, or answer everything with no Google key at
+  all. Hosted gateways such as OpenRouter work too. See [Local models](#local-models-off-by-default).
 - **Optional web search** — off by default; when on, uses Gemini's built-in Google Search grounding to
   answer with current information.
 - **Two built-in profiles** — *Gemini* (Flash-Lite: the best replies, about 950 requests a day) and
@@ -59,7 +63,7 @@ Add this to your instance's `config/extra.toml`:
 
 ```toml
 [[ballsdex.packages]]
-location = "git+https://github.com/OLi51/ballsdex-aichat.git@1.7.1"
+location = "git+https://github.com/OLi51/ballsdex-aichat.git@1.8.0"
 path = "aichat"
 enabled = true
 ```
@@ -85,9 +89,11 @@ If you forget to bump the version in `extra.toml`, nothing changes — the pinne
 installed. Check the [releases page](https://github.com/OLi51/ballsdex-aichat/releases) for what's
 new; anything that needs a settings change or a migration is called out in the release notes.
 
-**1.7.1** needs no settings change or migration. Lookup planning has now been tried against Google:
-its questions are reworded so collection and copies lookups run ahead, where in 1.7.0 none did.
-Gemma requests get 45 seconds instead of 30, after a real answer took 33.
+**1.8.0 adds local models** (see [Local models](#local-models-off-by-default)). Its migration adds
+the *Local model* settings with `local_mode` **off**, so nothing changes until you turn it on. It
+also brings two changes from trying 1.7.0 against Google: lookup planning's questions are reworded
+so collection and copies lookups run ahead, where in 1.7.0 none did, and Gemma requests get 45
+seconds instead of 30, after a real answer took 33.
 
 **1.7.0 adds lookup planning** (see [Lookup planning](#lookup-planning-off-by-default)). Its
 migration adds one setting, `decide_lookups`, which is **off**, so nothing changes until you turn it
@@ -115,6 +121,7 @@ so two distributions don't both claim the same files.
 1. Get a free Google AI Studio API key at <https://aistudio.google.com/apikey> — no credit card
    required, just a Google account.
 2. In the admin panel, open **AI chat settings**, paste the key into `api_key`, and tick `enabled`.
+   (Or skip the key and run a model of your own: see [Local models](#local-models-off-by-default).)
 3. Optionally edit `personality` to give the bot a voice. You do **not** need to tell it its own name
    or what's collected — that's injected automatically from your core settings. Just describe the
    personality.
@@ -256,6 +263,102 @@ rarest?", "show me my whole collection" and "what's my strongest special copy?".
 to function calling: two name a collectible, and on four Decision wasn't sure enough. To see it on
 your own key, run `scripts/live_check.py decide` (see [Development](#development)).
 
+### Local models (off by default)
+
+A model on your own machine can share the work with Google, or do all of it. aichat talks to it
+through the OpenAI-compatible endpoint that [Ollama](https://ollama.com), LM Studio, llama.cpp's
+server and vLLM all offer, with the same lookups, history and caps as Gemini. Its replies cost no
+Google quota, and its requests show in Daily usage as `local:<model>` without counting against
+`daily_request_budget`.
+
+Set it up under **Local model** in the admin panel:
+
+- `local_mode`:
+  - **Fallback**: Google answers as usual, and the local model answers whatever Google can't: the
+    daily stop or `daily_request_budget` reached, a refused key, an error, or a waiting list too
+    long to join (instead of turning the message away).
+  - **First**: the local model answers whenever it has a free slot. Google takes the messages that
+    arrive while it's busy, and any it fails.
+  - With **no `api_key`**, the local model answers everything, whichever mode is chosen.
+- `local_base_url`: the server's OpenAI-compatible address, ending in `/v1` (see below for Docker).
+- `local_model`: the model's name on that server, as `ollama list` shows it (for example
+  `gemma4:e4b`).
+- `local_context_tokens` (8,192): the context the server runs the model with. Each request is kept a
+  quarter under it, leaving the rest for the reply, and history gets a quarter of what's left. From
+  16,384 up, a turn gets Gemini's five rounds and longer lookups; under it, Gemma's three.
+- `local_max_concurrent` (1): replies worked on at once. One suits a single graphics card. Up to
+  twice that many wait for a slot; past that, a message is turned away like at the waiting-list door.
+- `local_timeout_seconds` (120): per request. The first request after a while also loads the model.
+
+Local turns run beside Google's queue, not in it, so a slow local reply never holds up a Google one.
+Lookup planning and web search are Google features and are left out of local turns.
+
+#### Which model, on what hardware
+
+[Gemma 4](https://ollama.com/library/gemma4) is a good start: it supports tool calling, and it's
+the family the Gemma profile already uses. Sizes are approximate; `ollama ps` shows whether a loaded
+model fits on the GPU (`100% GPU`) or spills onto the CPU, which is much slower.
+
+| Hardware | Model | Mode |
+|---|---|---|
+| No graphics card | Google only. A CPU can run `gemma4:e2b`, but a reply takes tens of seconds. | Off, or Fallback at most |
+| 8–16 GB graphics card | `gemma4:e4b` (about 10 GB) | Fallback |
+| 24 GB or more | `gemma4:26b` (about 18 GB, quick: 4B parameters active per token) or `gemma4:31b` (about 20 GB, slower) | First |
+
+#### Context size: set it on the server
+
+**Ollama runs a model with only 4K tokens of context on a graphics card under 24 GB**, unless told
+otherwise, and quietly cuts a longer request down to fit: the reply then forgets the start of the
+conversation. aichat sends up to 6K at its default of 8,192. So
+either start Ollama with a bigger context, or lower `local_context_tokens` to match:
+
+- Linux: `OLLAMA_CONTEXT_LENGTH=8192 ollama serve`, or `Environment="OLLAMA_CONTEXT_LENGTH=8192"` in
+  its systemd service.
+- Windows and macOS: set `OLLAMA_CONTEXT_LENGTH` to `8192` as a user environment variable, then quit
+  Ollama from the tray or menu bar and start it again.
+
+`ollama ps` shows the context a loaded model runs with. aichat logs a warning when the server
+counts far fewer tokens than it was sent, but only a clear cut shows that way; `scripts/live_check.py
+local` (see [Development](#development)) tells for sure.
+
+#### Reaching the server from Docker
+
+Ballsdex runs in Docker, so `localhost` inside the bot's container is the container itself, not
+your machine:
+
+- **Ollama on the same machine**, Docker Desktop (Windows, macOS): use
+  `http://host.docker.internal:11434/v1`.
+- **Same machine, Linux**: the same address, after adding this to the bot's service in
+  `docker-compose.yml`, and starting Ollama with `OLLAMA_HOST=0.0.0.0` so it listens beyond
+  localhost:
+
+  ```yaml
+      extra_hosts:
+        - "host.docker.internal:host-gateway"
+  ```
+
+  Ollama has no password, so don't let port 11434 through your firewall from the internet.
+- **Ollama as another Compose service** named `ollama`: `http://ollama:11434/v1`.
+- **Another machine on your network**: `http://<its address>:11434/v1`, with `OLLAMA_HOST=0.0.0.0` on
+  that machine.
+
+LM Studio's server is on port 1234 (`http://host.docker.internal:1234/v1`), llama.cpp's on 8080
+and vLLM's on 8000. An address with no path gets `/v1` added.
+
+#### Hosted gateways
+
+[OpenRouter](https://openrouter.ai) (`https://openrouter.ai/api/v1`) and
+[ZenMux](https://zenmux.ai) (`https://zenmux.ai/api/v1`) speak the same protocol: put the
+gateway's key in `local_api_key` and its model ID in `local_model`. Unlike your own server, they
+have limits, so set them:
+
+- `local_requests_per_minute`: OpenRouter's free models allow 20.
+- `local_daily_limit`: OpenRouter's free models allow 50 a day, or 1,000 once you've bought $10 of
+  credits; for a paid model, whatever keeps you inside your spending limit. aichat's day ends at
+  midnight US Pacific, like Google's; OpenRouter's at midnight UTC.
+
+When a limit is reached, or the gateway refuses, Google answers instead (if there's a key).
+
 ### Quota protection
 
 The profile sets the per-model pacing and the daily stop (see [Profiles](#profiles)); the
@@ -363,7 +466,8 @@ exhausted, or stay locked for hours after it had already refilled.
 ## Development
 
 The tests run the real package against stand-ins for Ballsdex core (`tests/stubs/`), a throwaway
-SQLite database and a fake Gemini, so no bot, key or network is needed:
+SQLite database, a fake Gemini and a stand-in OpenAI-compatible server, so no bot, key or network
+is needed:
 
 ```
 uv run --group dev pytest
@@ -379,6 +483,11 @@ Two scripts check the caps against reality:
   sends thinking text back, and whether it calls the tools properly. It then asks Gemini Decision 1
   to plan fourteen sample messages and prints each answer, its confidence and the plan aichat would
   make; `scripts/live_check.py decide` runs only that part.
+- `scripts/live_check.py local <address> <model> [context]` checks a local model or gateway
+  instead (`LOCAL_API_KEY=...` if it needs one; no Google key): the same chat and tool requests,
+  through the client aichat uses, then the same text at half and at full size for the context, to
+  see whether the server takes the full one whole. For Ollama on your own machine:
+  `uv run --group dev python scripts/live_check.py local http://localhost:11434/v1 gemma4:e4b`
 
 ### Releasing
 

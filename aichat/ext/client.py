@@ -4,7 +4,7 @@ import logging
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 from google import genai
 from google.genai import errors as genai_errors
@@ -366,10 +366,14 @@ async def run_chat(
     on_usage: Callable[[str, int, int], Awaitable[None]] | None = None,
     usage: TurnUsage | None = None,
     decider: Decider | None = None,
+    client: Any = None,
 ) -> tuple[str, Path | None]:
     """
     Runs one full turn of conversation against Gemini and returns (reply text, optional image
     path to attach).
+
+    `client` replaces the Gemini client: the local model's (local.LocalClient, 1.8.0) takes the
+    same calls and returns the same types, so it runs through everything below unchanged.
 
     Robustness:
     - `models` is tried in order; if one hits its quota, errors, or can't be reached, the next is
@@ -410,9 +414,10 @@ async def run_chat(
     """
     profile = profile or _DEFAULT_PROFILE
     usage = usage if usage is not None else TurnUsage()
-    client = genai.Client(
-        api_key=api_key, http_options=types.HttpOptions(timeout=int(profile.request_timeout * 1000))
-    )
+    if client is None:
+        client = genai.Client(
+            api_key=api_key, http_options=types.HttpOptions(timeout=int(profile.request_timeout * 1000))
+        )
     exhausted_models = exhausted_models or set()
     decls, allowed = build_tools(
         allow_stats=allow_stats,

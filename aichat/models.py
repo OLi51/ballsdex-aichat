@@ -1,8 +1,15 @@
+from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator, RegexValidator
 from django.db import models
 from django.utils.functional import cached_property
 
 COLON_IDS_RE = RegexValidator(r"^(\d{17,21}(;\d{17,21})*)?$", message="The IDs must be semicolon-separated")
+
+# Not URLValidator: it refuses a bare host name such as a Docker Compose service ("http://ollama:11434").
+LOCAL_URL_RE = RegexValidator(r"^(https?://\S+)?$", message="Start the address with http:// or https://")
+
+# Daily usage records the local model as "local:<name>", in a 64-character column.
+LOCAL_MODEL_MAX_LENGTH = 58
 
 DEFAULT_PERSONALITY = (
     "You are a warm, witty companion. You chat naturally like a friend, not like a corporate "
@@ -17,6 +24,11 @@ class AIChatSettings(models.Model):
     """
     Singleton configuration for the AI chat package, editable from the admin panel.
     """
+
+    class LocalMode(models.TextChoices):
+        OFF = "off", "Off"
+        FALLBACK = "fallback", "Fallback (when Google can't answer)"
+        FIRST = "first", "First (Google takes the overflow)"
 
     class Profile(models.TextChoices):
         GEMINI = "gemini", "Gemini Flash-Lite (best replies, about 950 requests a day)"
@@ -40,7 +52,7 @@ class AIChatSettings(models.Model):
         blank=True,
         default="",
         help_text="Google AI Studio API key (aistudio.google.com/apikey). Free tier, no credit card needed. "
-        "Required for this feature to work.",
+        "Required, unless a local model answers every message (see Local model).",
     )
     model = models.CharField(
         max_length=64,
@@ -155,12 +167,101 @@ class AIChatSettings(models.Model):
         "automatically retries without search rather than failing.",
     )
 
+    # A model on the owner's own machine, through any OpenAI-compatible server (Ollama, LM Studio,
+    # llama.cpp, vLLM). See ext/local.py.
+    local_mode = models.CharField(
+        max_length=16,
+        choices=LocalMode.choices,
+        default=LocalMode.OFF,
+        help_text="When the local model below answers. Fallback: whenever Google can't (a daily limit or "
+        "budget reached, an error, the waiting list too long). First: the local model answers whenever it has "
+        "room, and Google takes the rest and anything it fails. Without an API key, the local model answers "
+        "everything, whichever of the two is chosen.",
+    )
+    local_base_url = models.CharField(
+        max_length=200,
+        blank=True,
+        default="",
+        validators=(LOCAL_URL_RE,),
+        help_text="The server's OpenAI-compatible address, such as http://host.docker.internal:11434/v1 for "
+        "Ollama on the machine running the bot's Docker containers. An address with no path gets /v1 added. "
+        "Hosted gateways work too: https://openrouter.ai/api/v1 or https://zenmux.ai/api/v1, with their key "
+        "below and the limits below set.",
+    )
+    local_model = models.CharField(
+        max_length=LOCAL_MODEL_MAX_LENGTH,
+        blank=True,
+        default="",
+        help_text="The model's name on that server, exactly as it lists it (for Ollama, as in `ollama list`, "
+        "such as gemma4:e4b).",
+    )
+    local_api_key = models.CharField(
+        max_length=200,
+        blank=True,
+        default="",
+        help_text="Only if the server asks for one: a hosted gateway's key, or vLLM started with --api-key. "
+        "Ollama and LM Studio don't.",
+    )
+    local_context_tokens = models.PositiveIntegerField(
+        default=8192,
+        validators=(MinValueValidator(2048),),
+        help_text="The context size the server runs the model with, in tokens. aichat keeps each request a "
+        "quarter under it, leaving the rest for the reply. Ollama's own default is smaller than most models "
+        "allow: set OLLAMA_CONTEXT_LENGTH on the Ollama server to at least this, or it quietly cuts the "
+        "start off long requests.",
+    )
+    local_max_concurrent = models.PositiveIntegerField(
+        default=1,
+        validators=(MinValueValidator(1),),
+        help_text="How many replies the local model works on at once. One suits a single graphics card; "
+        "raise it only if the server runs requests in parallel (OLLAMA_NUM_PARALLEL, vLLM).",
+    )
+    local_requests_per_minute = models.PositiveIntegerField(
+        default=0,
+        help_text="0 for a server of your own. For a hosted gateway (OpenRouter, ZenMux), stay under its "
+        "limit: OpenRouter allows 20 a minute on its free models.",
+    )
+    local_daily_limit = models.PositiveIntegerField(
+        default=0,
+        help_text="Requests a day before aichat stops asking this model until Pacific midnight; Google "
+        "answers instead, if there is a key. 0 for a server of your own. For a hosted gateway, stay under its "
+        "daily limit (OpenRouter's free models: 50 a day, or 1,000 with credits bought) or your spending "
+        "limit.",
+    )
+    local_timeout_seconds = models.PositiveIntegerField(
+        default=120,
+        validators=(MinValueValidator(10),),
+        help_text="How long one request to the local model may take. Generous by default: a large model on a "
+        "home graphics card can take a minute over a long reply, and the first request after a while also "
+        "loads the model.",
+    )
+
     class Meta:
         db_table = "aichat_config"
         verbose_name_plural = "AI chat settings"
 
     def __str__(self) -> str:
         return "AI chat settings"
+
+    def clean(self):
+        super().clean()
+        if self.local_mode != self.LocalMode.OFF:
+            missing = {
+                name: "Needed when a local model is on."
+                for name in ("local_base_url", "local_model")
+                if not getattr(self, name).strip()
+            }
+            if missing:
+                raise ValidationError(missing)
+
+    @property
+    def local_ready(self) -> bool:
+        """True when a local model is switched on and has an address and a model name."""
+        return (
+            self.local_mode != self.LocalMode.OFF
+            and bool(self.local_base_url.strip())
+            and bool(self.local_model.strip())
+        )
 
     @cached_property
     def allowed_channels(self) -> list[int]:

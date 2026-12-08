@@ -38,6 +38,27 @@ class AIChatSettingsAdmin(admin.ModelAdmin):
             },
         ),
         (
+            "Local model",
+            {
+                "fields": (
+                    "local_mode",
+                    "local_base_url",
+                    "local_model",
+                    "local_api_key",
+                    "local_context_tokens",
+                    "local_max_concurrent",
+                    "local_timeout_seconds",
+                    "local_requests_per_minute",
+                    "local_daily_limit",
+                ),
+                "description": "A model running on your own machine, through any OpenAI-compatible server "
+                "(Ollama, LM Studio, llama.cpp, vLLM), or a hosted gateway such as OpenRouter or ZenMux. Its "
+                "requests show in Daily usage as local:<model> and don't count against daily_request_budget: "
+                "for a hosted gateway, set its own per-minute and per-day limits here. See the README for "
+                "which models suit which hardware, and how to reach the server from Docker.",
+            },
+        ),
+        (
             "Custom profile",
             {
                 "fields": ("model", "fallback_models", "requests_per_minute"),

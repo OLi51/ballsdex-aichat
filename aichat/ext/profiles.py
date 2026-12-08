@@ -12,9 +12,11 @@ The two built-in profiles differ in what runs out first:
 - Gemma 4: many requests a day (14,400 per model) but only 16K input tokens a minute per model,
   and every tool round re-sends the whole conversation. Here the token caps do all the work: a
   per-request cap, a token budget for history, fewer rows per lookup, fewer tool rounds, and a longer
-  turn so it can wait for the token window instead of failing. Each request still gets only 30
+  turn so it can wait for the token window instead of failing. Each request still gets only 45
   seconds: the Gemma service sometimes hangs, and a hung request should cost one model, not the
   turn.
+
+A local model (local.py) gets a profile made from its own settings rather than one of these.
 
 Custom keeps the 1.5.1 behaviour: the admin's own model chain and request rate, no token metering.
 It is for paid keys and setups the built-in profiles don't cover.
