@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import logging
+import re
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,7 +14,7 @@ from google.genai import types
 from .decide import Decider, Plan, lookup_note, note_overhead
 from .gemini_queue import ModelLimiters, RequestTooLargeError
 from .profiles import Profile
-from .quota import is_daily_quota_error, retry_delay
+from .quota import LOCAL_PREFIX, is_daily_quota_error, retry_delay
 from .tokens import TokenEstimator, data_tokens, request_tokens, text_tokens
 from .tools import ToolContext, build_tools, dispatch, shrink_result
 
@@ -36,15 +37,19 @@ REQUEST_TIMEOUT_SECONDS = 60
 # at least long enough not to collect another one at once, never so long that a bad hint stalls it.
 PENALTY_BOUNDS = (5.0, 60.0)
 
-# How long a model that failed on Google's side (a 5xx, or no answer in time) is tried after the
-# others. Gemma's free tier has answered 503 for minutes at a time and hung for half a minute; a
-# minute keeps a down model from leading every turn without forgetting it for long.
-SET_ASIDE_SECONDS = 60.0
+# How long a model that failed on the server's side (a 5xx, or no answer in time) is tried after
+# the others: a minute the first time, longer each time it fails again, until it answers (1.9.0).
+# Gemma's free tier has answered 503 for minutes at a time and hung for half a minute. A single
+# minute (1.6.1) had worn off by the next turn, so a model that was down all day still led every
+# turn with a failure.
+SET_ASIDE_STEPS = (60.0, 120.0, 300.0, 900.0)
 
 # Gemma 4 thinks before every answer unless told not to, and on the free tier that is slow: a
 # 26-token answer has come with 242 tokens of thinking. "minimal" is the level the API accepts for
 # Gemma 4 (a thinking budget, or "low", is refused with a 400). Gemini models keep their default.
-THINKING_LEVELS = {"gemma-4": types.ThinkingLevel.MINIMAL}
+# Matched against the model name without "local:" and with any gateway prefix ("google/"), so a
+# local Gemma 4 (gemma4:e4b on Ollama) is asked too; LocalClient sends it as reasoning_effort.
+THINKING_LEVELS = {r"(^|/)gemma-?4": types.ThinkingLevel.MINIMAL}
 # Models that refused the thinking level anyway (a 400 about thinking): asked without it from then on.
 _THINKING_REFUSED: set[str] = set()
 
@@ -60,12 +65,34 @@ _DEFAULT_PROFILE = Profile(
 
 @dataclass
 class TurnUsage:
-    """What one turn cost: API requests made, and input/output tokens as reported (or estimated)."""
+    """
+    What one turn cost and how it went: API requests made, input/output tokens as reported (or
+    estimated), and, for the turn's log line (1.9.0), which model answered, which failed before it
+    and why, the lookups that ran and what lookup planning decided.
+    """
 
     requests: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
     models: list[str] = field(default_factory=list)
+    answered_by: str | None = None
+    failed: list[tuple[str, str]] = field(default_factory=list)
+    lookups: list[str] = field(default_factory=list)
+    plan: str | None = None
+
+    def summary(self) -> str:
+        """The turn in one line, for the log: who answered or that nobody did, then the cost."""
+        failed = ", ".join(f"{model} {why}" for model, why in self.failed)
+        if self.answered_by:
+            head = f"answered by {self.answered_by}" + (f" (after {failed})" if failed else "")
+        else:
+            head = f"not answered ({failed or 'no model tried'})"
+        lookups = ", ".join(self.lookups) or "none"
+        plan = f", plan: {self.plan}" if self.plan else ""
+        return (
+            f"{head}; {self.requests} request{'' if self.requests == 1 else 's'}, lookups {lookups}, "
+            f"{self.input_tokens:,} in / {self.output_tokens:,} out tokens{plan}"
+        )
 
 
 @dataclass
@@ -162,14 +189,40 @@ def thinking_config(model: str) -> types.ThinkingConfig | None:
     """The thinking level to ask `model` for, or None for the model's own default."""
     if model in _THINKING_REFUSED:
         return None
-    for prefix, level in THINKING_LEVELS.items():
-        if model.lower().startswith(prefix):
+    name = model.lower().removeprefix(LOCAL_PREFIX)
+    for pattern, level in THINKING_LEVELS.items():
+        if re.search(pattern, name):
             return types.ThinkingConfig(thinking_level=level)
     return None
 
 
 def _is_thinking_refusal(exc: BaseException) -> bool:
-    return getattr(exc, "code", None) == 400 and "think" in str(exc).lower()
+    # Google says "thinking"; an OpenAI-compatible server refusing reasoning_effort says "reasoning".
+    text = str(exc).lower()
+    return getattr(exc, "code", None) == 400 and ("think" in text or "reasoning" in text)
+
+
+def failure_reason(exc: BaseException) -> str:
+    """A failed attempt in a few words, for the turn's log line: "503", "429 daily", "timeout"."""
+    code = getattr(exc, "code", None)
+    if isinstance(code, int):
+        if code == 429:
+            return "429 daily" if is_daily_quota_error(exc) else "429"
+        return str(code)
+    if isinstance(exc, RequestTooLargeError):
+        return "too large"
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return "timeout"
+    return type(exc).__name__
+
+
+def _set_aside(limiters: ModelLimiters, model: str) -> float:
+    """Set `model` aside for the next of SET_ASIDE_STEPS, and say for how long."""
+    limiter = limiters.get(model)
+    seconds = SET_ASIDE_STEPS[min(limiter.strikes, len(SET_ASIDE_STEPS) - 1)]
+    limiter.strikes += 1
+    limiter.set_aside(seconds)
+    return seconds
 
 
 async def _prefetch(
@@ -183,6 +236,7 @@ async def _prefetch(
     estimate runs highest.
     """
     result = await dispatch(plan.lookup, dict(plan.args), ctx)
+    meter.usage.lookups.append(f"{plan.lookup} (planned)")
     cap = meter.profile.max_request_tokens
     if cap:
         factor = max([meter.factor(m) for m in models] or [1.0])
@@ -194,6 +248,11 @@ async def _prefetch(
     last = history[-1]
     note = types.Part.from_text(text=lookup_note(plan.lookup, plan.args, result))
     return history[:-1] + [types.Content(role=last.role, parts=[*(last.parts or []), note])]
+
+
+def _label(model: str, tools: list[types.Tool]) -> str:
+    """The model as the log names an attempt: "+search" when it went with Google Search grounding."""
+    return model + (" +search" if any(t.google_search is not None for t in tools) else "")
 
 
 def _without_tools(config: types.GenerateContentConfig) -> types.GenerateContentConfig:
@@ -298,8 +357,9 @@ async def _run_once(
     history: list[types.Content],
     ctx: ToolContext,
     meter: _Meter,
+    lookups: list[str],
 ) -> tuple[str, Path | None]:
-    """One model+toolset attempt, including the function-calling loop."""
+    """One model+toolset attempt, including the function-calling loop. The lookups it runs go in `lookups`."""
     ctx.pending_attachment = None  # reset in case a prior attempt half-populated it
     contents = list(history)
     rounds = max(meter.profile.tool_rounds, 1)
@@ -326,6 +386,7 @@ async def _run_once(
             return response.text or FALLBACK_REPLY, ctx.pending_attachment
 
         contents.append(_without_thoughts(response.candidates[0].content))
+        lookups.extend(call.name for call in calls)
         results = [await dispatch(call.name, dict(call.args or {}), ctx) for call in calls]
         next_with_tools = round_index + 1 < rounds - 1
         results = _fit_results(meter, model, contents, calls, results, next_with_tools)
@@ -367,6 +428,7 @@ async def run_chat(
     usage: TurnUsage | None = None,
     decider: Decider | None = None,
     client: Any = None,
+    bot_commands: list[dict] | None = None,
 ) -> tuple[str, Path | None]:
     """
     Runs one full turn of conversation against Gemini and returns (reply text, optional image
@@ -392,10 +454,16 @@ async def run_chat(
       grounded call still fails, the same model is retried without search before moving on.
     - A per-minute 429 keeps that model out of the rotation for as long as the 429 asks (within
       PENALTY_BOUNDS), so the next turn goes to another model instead of collecting another 429.
-    - A 5xx or a timeout sets that model aside for SET_ASIDE_SECONDS: later turns try the other
-      models first, without waiting for it (see RateLimiter.set_aside).
+    - A 5xx or a timeout sets that model aside: later turns try the other models first, without
+      waiting for it (see RateLimiter.set_aside). A minute the first time, longer each time it
+      fails again, back to a minute once it answers (SET_ASIDE_STEPS).
     - Gemma 4 is asked for minimal thinking (see THINKING_LEVELS). If a model refuses the level,
       the same model is asked again without it, and never sent it again.
+    - Automatic function calling (google-genai calling Python functions itself) is switched off:
+      the tools are declarations, run here, and the SDK only logged that it was on.
+
+    `usage` also collects what the turn's log line needs (TurnUsage.summary): the model that
+    answered, each failed attempt, the lookups run and the lookup plan.
 
     Lookup planning (`decider`, 1.7.0): Gemini Decision 1 reads the conversation first. When it is
     sure nothing needs looking up, the requests go without tool declarations; when it is sure of one
@@ -409,8 +477,9 @@ async def run_chat(
     estimate (`estimator`), settle the window, and go to `on_usage`; `usage` collects the turn's
     totals for the caller.
 
-    Tool exposure: the collection tools are always available (speaker's own data only); events,
-    stats/search and artwork are gated by the owner's settings.
+    Tool exposure: the collection tools are always available (speaker's own data only), and so is
+    the bot's command list when `bot_commands` is given (1.9.0); events, stats/search and artwork
+    are gated by the owner's settings.
     """
     profile = profile or _DEFAULT_PROFILE
     usage = usage if usage is not None else TurnUsage()
@@ -425,9 +494,14 @@ async def run_chat(
         allow_events=allow_events,
         rows_default=profile.rows_default,
         rows_max=profile.rows_max,
+        commands=bool(bot_commands),
     )
     ctx = ToolContext(
-        discord_id=discord_id, allowed=allowed, rows_default=profile.rows_default, rows_max=profile.rows_max
+        discord_id=discord_id,
+        allowed=allowed,
+        rows_default=profile.rows_default,
+        rows_max=profile.rows_max,
+        commands=list(bot_commands or []),
     )
     meter = _Meter(
         profile=profile,
@@ -443,7 +517,7 @@ async def run_chat(
     plan = Plan()
     if decider is not None and decls:
         plan = await decider.plan(api_key=api_key, history=history, allowed=allowed, rows_max=profile.rows_max)
-        log.info(f"Lookup plan: {plan.reason}")
+        usage.plan = plan.reason
     if plan.lookup is not None:
         history = await _prefetch(plan, history, ctx, meter, models)
 
@@ -461,11 +535,21 @@ async def run_chat(
         attempts.append((model, base_tools))
 
     failures: list[tuple[str, BaseException]] = []
+    planned = list(usage.lookups)
+
+    def failed(model: str, tools: list[types.Tool], exc: BaseException):
+        failures.append((model, exc))
+        usage.failed.append((_label(model, tools), failure_reason(exc)))
+
     while attempts:
         model, tools = attempts.popleft()
         config = types.GenerateContentConfig(
-            system_instruction=system_prompt, tools=tools or None, thinking_config=thinking_config(model)
+            system_instruction=system_prompt,
+            tools=tools or None,
+            thinking_config=thinking_config(model),
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
+        lookups: list[str] = []
         try:
             result = await _run_once(
                 client=client,
@@ -474,6 +558,7 @@ async def run_chat(
                 history=history,
                 ctx=ctx,
                 meter=meter,
+                lookups=lookups,
             )
         except genai_errors.APIError as e:
             if config.thinking_config is not None and _is_thinking_refusal(e):
@@ -481,9 +566,9 @@ async def run_chat(
                 log.warning(f"{model} refused the thinking level; asking it again without one: {e}")
                 attempts.appendleft((model, tools))
                 continue
-            failures.append((model, e))
+            failed(model, tools, e)
             if is_key_error(e):
-                log.warning(f"Gemini refused the API key (model={model}); not trying other models: {e}")
+                log.warning(f"The API key was refused (model={model}); not trying other models: {e}")
                 raise ChainFailedError(failures) from e
             # A model that says its *daily* quota is gone will say so again on every turn until
             # Pacific midnight. Remember it, so the chain stops leading with a model that can only
@@ -495,20 +580,21 @@ async def run_chat(
                 low, high = PENALTY_BOUNDS
                 limiters.get(model).penalize(min(max(retry_delay(e), low), high))
             elif (getattr(e, "code", None) or 0) >= 500 and limiters is not None:
-                limiters.get(model).set_aside(SET_ASIDE_SECONDS)
-            log.warning(f"Gemini attempt failed (model={model}), trying next: {e}")
+                aside = _set_aside(limiters, model)
+                log.warning(f"Attempt failed (model={model}), set aside for {aside:.0f} s, trying next: {e}")
+                continue
+            log.warning(f"Attempt failed (model={model}), trying next: {e}")
             continue
         except RequestTooLargeError as e:
             # Another model's token estimate may differ enough to fit; usually none will, and the
             # failure says why.
-            failures.append((model, e))
+            failed(model, tools, e)
             log.warning(f"Request too large for {model}, trying next: {e}")
             continue
         except NETWORK_ERRORS as e:
-            failures.append((model, e))
-            if limiters is not None:
-                limiters.get(model).set_aside(SET_ASIDE_SECONDS)
-            log.warning(f"Gemini attempt could not complete (model={model}), trying next: {e!r}")
+            failed(model, tools, e)
+            aside = f", set aside for {_set_aside(limiters, model):.0f} s" if limiters is not None else ""
+            log.warning(f"Attempt could not complete (model={model}){aside}, trying next: {e!r}")
             continue
 
         # The daily-exhausted flag is a belief formed from one response. A model that answers has
@@ -516,6 +602,10 @@ async def run_chat(
         if model in exhausted_models and on_daily_recovered is not None:
             exhausted_models.discard(model)
             await on_daily_recovered(model)
+        if limiters is not None:
+            limiters.get(model).recovered()
+        usage.answered_by = _label(model, tools)
+        usage.lookups = planned + lookups
         return result
 
     raise ChainFailedError(failures)

@@ -14,6 +14,7 @@ class AIChatSettingsAdmin(admin.ModelAdmin):
                     "profile",
                     "api_key",
                     "personality",
+                    "facts",
                     "max_history",
                     "allowed_channel_ids",
                 )
@@ -96,7 +97,7 @@ class DailyUsageAdmin(admin.ModelAdmin):
 
 @admin.register(ChatMessage)
 class ChatMessageAdmin(admin.ModelAdmin):
-    list_display = ("channel_id", "author_id", "role", "content", "created_at")
-    list_filter = ("role",)
-    search_fields = ("channel_id", "author_id", "content")
+    list_display = ("channel_id", "author_id", "role", "content", "model", "created_at")
+    list_filter = ("role", "model")
+    search_fields = ("channel_id", "author_id", "content", "model")
     ordering = ("-created_at",)

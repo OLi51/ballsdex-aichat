@@ -12,6 +12,10 @@ through function calling, so it answers from your bot's real data instead of mak
   mention in a reply shows as a name but notifies no one, and `@everyone`/`@here` do nothing.
 - **Knows your bot** — the bot's name and collectible name (and your `/about` description, if you've
   customized it) are baked into every request, so the AI stays in character as *your* bot.
+- **Knows how your bot works** — your bot's own slash commands, with Discord's descriptions, are a
+  lookup it can always use (staff commands are left out), and the `facts` box holds whatever else it
+  should know: how your currency is earned, server rules, this week's event. Without them a model
+  guesses, and gets it wrong. It replies in the language it's spoken to in.
 - **Reads live game data** — the speaker's own collection is always available (it can never read
   anyone else's), at two levels of detail the AI picks between:
   - *Overview* — one entry per kind of collectible, with how many copies, rarity, attack/health and
@@ -55,6 +59,9 @@ through function calling, so it answers from your bot's real data instead of mak
   messages away when the line is too long, one per-user cooldown shared by `/chat` and mentions, a
   daily stop per model, and an optional daily request budget that makes the bot bow out gracefully
   rather than start failing. See [Quota protection](#quota-protection).
+- **Says what it did** — every turn writes one log line: the model that answered, the ones that
+  failed before it and why, the lookups, tokens and time. Stored replies keep the model that wrote
+  them. See [The log](#the-log).
 - **Free to run** — designed around Google AI Studio's permanent free tier (no credit card).
 
 ## Installation
@@ -63,7 +70,7 @@ Add this to your instance's `config/extra.toml`:
 
 ```toml
 [[ballsdex.packages]]
-location = "git+https://github.com/OLi51/ballsdex-aichat.git@1.8.0"
+location = "git+https://github.com/OLi51/ballsdex-aichat.git@1.9.0"
 path = "aichat"
 enabled = true
 ```
@@ -88,6 +95,13 @@ docker compose down && docker compose up -d
 If you forget to bump the version in `extra.toml`, nothing changes — the pinned tag is what gets
 installed. Check the [releases page](https://github.com/OLi51/ballsdex-aichat/releases) for what's
 new; anything that needs a settings change or a migration is called out in the release notes.
+
+**1.9.0** came out of the first test on a live bot. Its migration adds `facts` (empty) and a `model`
+column on stored replies, so nothing changes until you fill `facts` in. Each turn now writes a log
+line saying which model answered (see [The log](#the-log)); a model that keeps failing on Google's
+side is set aside for longer each time; a local Gemma 4 is asked not to reason, and a local model on
+your own machine is loaded when the bot starts. The AI can look up your bot's slash commands, and is
+told to reply in the language it's spoken to in and not to make up how your game works.
 
 **1.8.0 adds local models** (see [Local models](#local-models-off-by-default)). Its migration adds
 the *Local model* settings with `local_mode` **off**, so nothing changes until you turn it on. It
@@ -125,7 +139,10 @@ so two distributions don't both claim the same files.
 3. Optionally edit `personality` to give the bot a voice. You do **not** need to tell it its own name
    or what's collected — that's injected automatically from your core settings. Just describe the
    personality.
-4. Optionally restrict it to specific **server** channels with `allowed_channel_ids` (DMs are never
+4. Optionally fill in `facts` with what the bot should know about your game and server: how the
+   currency is earned, what the main commands are for, rules, current events. It's sent with every
+   message, so keep it to a short paragraph or list (2,000 characters at most).
+5. Optionally restrict it to specific **server** channels with `allowed_channel_ids` (DMs are never
    restricted by that list — see below).
 
 ### Direct messages
@@ -230,7 +247,7 @@ from the chat models'. aichat acts on an answer only when Decision is at least 8
 
 - **Nothing to look up** (greetings, small talk, opinions): the chat model gets no lookup tools that
   turn, which makes the request smaller and keeps the model from wandering into one.
-- **The speaker's balance, or the events list**: aichat runs the lookup first and adds the result to
+- **The speaker's balance, the events list or the bot's commands**: aichat runs the lookup first and adds the result to
   the message, so the reply takes one chat request instead of two.
 - **The speaker's collection or copies**, when no collectible is named and the order, specials-only,
   favourites-only and full-list questions are all settled: the same, with those settings.
@@ -253,8 +270,8 @@ function calling and nothing is lost but the saving:
 - it refuses the request (for instance a key that can't use Decision): planning is off until the bot
   restarts, and the log says why.
 
-Every turn logs its plan as `Lookup plan: …`, with Decision's choice, its confidence and how long it
-took.
+Every turn's log line (see [The log](#the-log)) ends with its plan, `plan: …`: Decision's choice, its
+confidence and how long it took.
 
 **Tried against Google** with the live check's 14 sample messages: Decision picked the right lookup
 for all of them, in 0.24 to 1.5 seconds each. aichat acted on 8: no tools for small talk, and a
@@ -289,6 +306,21 @@ Set it up under **Local model** in the admin panel:
 - `local_max_concurrent` (1): replies worked on at once. One suits a single graphics card. Up to
   twice that many wait for a slot; past that, a message is turned away like at the waiting-list door.
 - `local_timeout_seconds` (120): per request. The first request after a while also loads the model.
+
+**Gemma 4 is asked not to reason**, as on Google: a local Gemma 4 thinks before every answer unless
+told not to, which on `gemma4:e4b` meant about 900 output tokens a reply that nobody saw, and a
+slower answer.
+aichat sends `reasoning_effort: none` for it; a server that refuses that is asked again without it,
+and isn't sent it again. Other models keep their own default.
+
+**Loaded when the bot starts.** With a local model on this machine or its network (`localhost`,
+`host.docker.internal`, a private address or a Compose service name), aichat sends it a one-token
+request when the bot starts, so the server loads the model before anyone is waiting, and logs how
+long that took. Hosted gateways are left alone. Ollama unloads a model after five minutes unused,
+and loading `gemma4:e4b` took 38 seconds on the first test machine, so the next message pays that
+again. To keep it loaded, set `OLLAMA_KEEP_ALIVE` on the Ollama server, the same way as
+`OLLAMA_CONTEXT_LENGTH` below: `30m` for half an hour, or `-1` for as long as Ollama runs. The model
+holds its graphics memory for that long.
 
 Local turns run beside Google's queue, not in it, so a slow local reply never holds up a Google one.
 Lookup planning and web search are Google features and are left out of local turns.
@@ -462,6 +494,34 @@ find the bot resting. It's also global to the *host*: the day boundary is US Pac
 where your server is or what timezone it's set to, because that's when Google's quota actually
 resets. A budget counting your local midnight would either free up while the real quota was still
 exhausted, or stay locked for hours after it had already refilled.
+
+## The log
+
+Every turn writes one line to the bot's log, under `ballsdex.packages.aichat`:
+
+```
+Turn for alice (gemma) done in 35.2 s: answered by gemma-4-31b-it (after gemma-4-26b-a4b-it 503); 2 requests, lookups none, 1,412 in / 96 out tokens, plan: nothing to look up (chat at 0.94), in 0.31 s
+Turn for bob (local) done in 9.1 s: answered by local:gemma4:e4b; 2 requests, lookups get_my_balance, 2,950 in / 41 out tokens, plan: not asked (local)
+```
+
+- In brackets: the profile the turn ran under (`gemini`, `gemma`, `custom`), or `local`.
+- `answered by`: the model whose reply was sent, `+search` when it searched the web. The models
+  that failed before it follow, each with why: the HTTP status (`503`, `429`, `429 daily`, `400`),
+  `timeout`, `too large` (over the request cap) or the network error.
+- `requests` counts every request, the failed ones too; the tokens are Google's or the server's
+  own count where it gave one.
+- `lookups`: the tools the answering model called, in order; `(planned)` marks one lookup planning
+  ran first.
+- `gave up` instead of `done`: every round was used up and the reply is the "tangled up" apology.
+- When no model answers, the line is a warning, `failed` or `was cancelled (job timeout?)`, ending
+  in `not answered (…)` with every failure. Then comes the usual reply about why, and with a local
+  model, the line for its own try.
+
+A model that fails on the server's side (a 5xx, or no answer in time) is tried after the others
+for a minute, then 2, 5 and 15 minutes if it keeps failing, and back to a minute once it answers.
+The warning for each failure says for how long.
+
+In the admin panel, **AI chat messages** shows each stored reply's model, and can be filtered by it.
 
 ## Development
 

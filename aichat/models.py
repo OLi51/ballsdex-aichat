@@ -8,6 +8,9 @@ COLON_IDS_RE = RegexValidator(r"^(\d{17,21}(;\d{17,21})*)?$", message="The IDs m
 # Not URLValidator: it refuses a bare host name such as a Docker Compose service ("http://ollama:11434").
 LOCAL_URL_RE = RegexValidator(r"^(https?://\S+)?$", message="Start the address with http:// or https://")
 
+# Pinned facts ride along with every request, so they are kept to roughly 500 tokens.
+FACTS_MAX_LENGTH = 2000
+
 # Daily usage records the local model as "local:<name>", in a 64-character column.
 LOCAL_MODEL_MAX_LENGTH = 58
 
@@ -79,6 +82,15 @@ class AIChatSettings(models.Model):
     personality = models.TextField(
         default=DEFAULT_PERSONALITY,
         help_text="System prompt describing the bot's personality and how it should behave.",
+    )
+    facts = models.TextField(
+        blank=True,
+        default="",
+        max_length=FACTS_MAX_LENGTH,
+        help_text="Facts about this bot and server that the AI should know, sent with every message: how to "
+        "earn the currency, what the main commands do, server rules, what's on this week. Without them it "
+        "guesses how the game works, and gets it wrong. Plain sentences or a short list; keep it short, as "
+        "every request carries it. Empty sends nothing.",
     )
     max_history = models.PositiveIntegerField(
         default=12,
@@ -319,8 +331,17 @@ class ChatMessage(models.Model):
     author_id = models.BigIntegerField(
         null=True, blank=True, help_text="Discord user ID who sent it, blank for assistant replies"
     )
+    MODEL_LENGTH = 128
+
     role = models.CharField(max_length=16, choices=Role.choices)
     content = models.TextField()
+    model = models.CharField(
+        max_length=MODEL_LENGTH,
+        blank=True,
+        default="",
+        help_text="The model that wrote this reply (local:<name> for the local model, +search when it "
+        "searched the web). Blank for questions, and for replies stored before 1.9.0.",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

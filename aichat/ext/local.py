@@ -23,6 +23,7 @@ daily limit for it; both are off for a server of your own.
 """
 
 import asyncio
+import ipaddress
 import json
 import logging
 import re
@@ -67,6 +68,20 @@ _last_truncation_warning = float("-inf")
 # Reasoning models (Qwen 3, DeepSeek R1 and others) on some servers put their thinking in the reply.
 _THINK_RE = re.compile(r"<think>.*?(</think>|$)", re.DOTALL)
 
+# A thinking level, as run_chat asks for it (client.THINKING_LEVELS), in OpenAI's reasoning_effort.
+# Ollama takes "none" and then doesn't reason at all: a one-line answer from gemma4:e4b took 4.3 s
+# that way and 16.3 s at "low", and without either a reply spent ~900 output tokens no one saw.
+REASONING_EFFORT = {
+    types.ThinkingLevel.MINIMAL: "none",
+    types.ThinkingLevel.LOW: "low",
+    types.ThinkingLevel.MEDIUM: "medium",
+    types.ThinkingLevel.HIGH: "high",
+}
+
+# Loading a model is the slow part of a cold start (38 s for gemma4:e4b on the first test machine),
+# so the warm-up waits at least this long.
+WARM_UP_SECONDS = 180.0
+
 T = TypeVar("T")
 
 
@@ -98,6 +113,25 @@ def chat_url(base_url: str) -> str:
     if not urlsplit(base).path:
         base += "/v1"
     return base + "/chat/completions"
+
+
+def is_own_server(base_url: str) -> bool:
+    """
+    True when the address is this machine or its network: localhost, Docker's host name, a private
+    IP, or a bare name such as a Compose service ("ollama"). Hosted gateways are none of these.
+    """
+    host = (urlsplit(base_url.strip()).hostname or "").lower()
+    if not host:
+        return False
+    if host in ("localhost", "host.docker.internal") or "." not in host:
+        return True
+    if host.endswith((".local", ".lan", ".internal", ".home.arpa")):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_private or address.is_loopback
 
 
 def local_profile(config: "AIChatSettings") -> Profile:
@@ -285,9 +319,31 @@ class LocalClient:
         }
         if decls:
             body["tools"] = to_tools(decls)
+        thinking = config.thinking_config
+        effort = REASONING_EFFORT.get(thinking.thinking_level) if thinking is not None else None
+        if effort:
+            # A server that refuses it answers 400 about "reasoning"; run_chat then asks again
+            # without a thinking level, and never sends this model one again.
+            body["reasoning_effort"] = effort
         response = from_reply(await self._post(body))
         self._check_truncation(model, response, request_tokens(system, decls, contents))
         return response
+
+    async def warm_up(self, model: str) -> float:
+        """
+        Ask for one token, so the server loads the model now rather than on the first message, and
+        say how long that took. Ollama unloads a model after five minutes unused (OLLAMA_KEEP_ALIVE)
+        and loading it again is most of a cold reply's wait.
+        """
+        body: dict[str, Any] = {
+            "model": model.removeprefix(LOCAL_PREFIX),
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": 1,
+            "stream": False,
+        }
+        started = time.monotonic()
+        await self._post(body)
+        return time.monotonic() - started
 
     async def _post(self, body: dict) -> dict:
         headers = {"content-type": "application/json"}

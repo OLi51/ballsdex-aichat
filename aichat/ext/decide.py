@@ -95,6 +95,11 @@ _LOOKUPS: dict[str, tuple[str | None, str]] = {
         ),
     ),
     "balance": ("get_my_balance", "How much in-game currency the speaker has."),
+    "commands": (
+        "list_bot_commands",
+        "How to do something with the bot, or which commands it has: how to earn currency, catch, trade, "
+        "or what a command does.",
+    ),
     "events": ("list_special_events", "Special events: which are on now, which are over, which are coming."),
     "collectible": (
         None,
@@ -277,7 +282,7 @@ def read_plan(answers: dict, allowed: set[str], rows_max: int) -> Plan:
         return Plan(tools=False, reason=f"nothing to look up ({said})")
     if tool is None or tool not in allowed:
         return Plan(reason=f"function calling for {said}")
-    if tool in ("get_my_balance", "list_special_events"):
+    if tool in ("get_my_balance", "list_special_events", "list_bot_commands"):
         return Plan(lookup=tool, reason=said)
 
     # The collection or the copies: every argument has to be settled, or the model asks itself.

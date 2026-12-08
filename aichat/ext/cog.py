@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import logging
 import math
@@ -18,7 +19,17 @@ from settings.models import settings
 from .client import FALLBACK_REPLY, TurnUsage, is_key_error, run_chat
 from .decide import Decider
 from .gemini_queue import GeminiQueue, ModelLimiters, QueueFullError, TurnStats
-from .local import LOCAL, LocalBusyError, LocalClient, LocalLimitError, LocalLine, local_profile
+from .local import (
+    LOCAL,
+    WARM_UP_SECONDS,
+    LocalBusyError,
+    LocalClient,
+    LocalLimitError,
+    LocalLine,
+    is_own_server,
+    local_profile,
+    model_id,
+)
 from .profiles import Profile, resolve
 from .quota import BudgetExhaustedError, ChainExhaustedError, DailyBudget, UserCooldown
 from .tokens import TokenEstimator, content_tokens
@@ -86,6 +97,31 @@ def _readable(
     return _MENTION_RE.sub(replace, text).strip()
 
 
+def _command_rows(bot) -> list[dict]:
+    """
+    The bot's global slash commands for list_bot_commands: "/name sub" and Discord's description.
+
+    Staff commands are left out: any command or group with default permissions set, which Discord
+    hides from members without them ("0" means administrators only). So are server-specific
+    commands, such as an admin server's, and context-menu commands.
+    """
+    tree = getattr(bot, "tree", None)
+    if tree is None:
+        return []
+    rows = []
+    for command in tree.get_commands(type=discord.AppCommandType.chat_input):
+        if getattr(command, "default_permissions", None) is not None:
+            continue
+        if isinstance(command, app_commands.Group):
+            leaves = [c for c in command.walk_commands() if isinstance(c, app_commands.Command)]
+        else:
+            leaves = [command]
+        for leaf in leaves:
+            description = leaf.description if leaf.description not in ("", "…", "...") else ""
+            rows.append({"command": f"/{leaf.qualified_name}", "description": description})
+    return sorted(rows, key=lambda r: r["command"])
+
+
 @dataclass
 class _Turn:
     """One accepted message, waiting for or getting its reply."""
@@ -100,7 +136,7 @@ class _Turn:
         return f"{self.author_name}: {self.text}"
 
 
-def _build_system_prompt(personality: str, speaker: str | None = None) -> str:
+def _build_system_prompt(personality: str, speaker: str | None = None, facts: str = "") -> str:
     """
     Bake the bot's identity into every request by prepending the core Ballsdex settings
     (the same values that name the bot everywhere else) ahead of the admin-authored
@@ -114,6 +150,10 @@ def _build_system_prompt(personality: str, speaker: str | None = None) -> str:
       say "countryball" — otherwise the AI would introduce itself with the wrong collectible.
     - A behavioral guard tells the AI not to over-play its "I'm just a collector bot" identity
       or hide behind it to refuse ordinary requests.
+    - 1.9.0, from the first tests with a small local model: it answered a Hungarian question in
+      English, turned down a guessing game to talk about collections instead, and made up how the
+      currency is earned. So: reply in the speaker's language, join in, and don't invent the game's
+      rules, with the owner's `facts` (pinned facts) as the one place they're written down.
     - `speaker` names who sent the message being answered. A channel's history mixes several people,
       while the "my collection" tools only ever read the current speaker's data — without being told
       who that is, the model would happily answer Bob's "what's my rarest?" from Alice's answer a
@@ -145,11 +185,37 @@ def _build_system_prompt(personality: str, speaker: str | None = None) -> str:
         "limitations. Keep replies concise and in character."
     )
 
+    parts.append(
+        "Join in with games, jokes and off-topic chat the way a friend would. Your lookups are there for "
+        "when someone asks about the game, not a reason to steer every conversation back to it."
+    )
+
+    parts.append(
+        "Always reply in the language of the latest message, the one you are answering, even if earlier "
+        "messages or these instructions are in another language."
+    )
+
+    # The currency only when the game has one, as with the balance lookup (tools.build_tools).
+    things = collectibles
+    if settings.currency_enabled:
+        things += f" or {settings.currency_plural or 'currency'}"
+    parts.append(
+        f"Never make up how {bot_name} works: how to get {things}, which commands exist, "
+        "events or rules. Go by the owner's facts, if any are given below, and your lookups; if they "
+        "don't say, say you're not sure."
+    )
+
     # The personality field has a model-level default, but guard against it being blanked out.
     parts.append(
         "--- Your personality and behavior (set by the bot owner) ---\n"
         + (personality.strip() or "Be warm, brief, and friendly.")
     )
+
+    if facts.strip():
+        parts.append(
+            "--- Facts about this bot and server (set by the bot owner; trust these over anything you "
+            "assume) ---\n" + facts.strip()
+        )
 
     if speaker:
         parts.append(
@@ -195,6 +261,17 @@ def _fit_history(history: list[types.Content], budget: int) -> list[types.Conten
     while kept and kept[0].role == "model":
         kept.pop(0)
     return kept
+
+
+def _brief(exc: BaseException) -> str:
+    """
+    An error for a log line that follows the turn's own: a failed chain is already itemised there
+    (TurnUsage.summary), so only its size is repeated; anything else, in full.
+    """
+    failures = getattr(exc, "failures", None)
+    if failures is not None:
+        return f"all {len(failures)} attempts failed (see the turn line above)"
+    return repr(exc)
 
 
 def _friendly_error(exc: Exception) -> str:
@@ -243,9 +320,35 @@ class AIChat(commands.Cog):
         # queue, and its own pacing, for hosted gateways with a per-minute limit.
         self.local_line = LocalLine()
         self.local_limiters = ModelLimiters()
+        self._warm_task: asyncio.Task | None = None
+
+    async def cog_load(self):
+        # A local model on this machine or network is loaded now, while nobody is waiting, rather
+        # than by the first message after a restart. Not a hosted gateway: there every request
+        # counts, and there is nothing to load.
+        config = await AIChatSettings.objects.afirst()
+        if config and config.enabled and config.local_ready and is_own_server(config.local_base_url):
+            self._warm_task = asyncio.create_task(self._warm_up(config))
 
     def cog_unload(self):
         self.queue.stop()
+        if self._warm_task is not None:
+            self._warm_task.cancel()
+
+    async def _warm_up(self, config: AIChatSettings):
+        model = model_id(config)
+        client = LocalClient(
+            base_url=config.local_base_url,
+            api_key=config.local_api_key,
+            timeout=max(float(config.local_timeout_seconds), WARM_UP_SECONDS),
+            context_tokens=config.local_context_tokens,
+        )
+        try:
+            seconds = await client.warm_up(model)
+        except Exception as e:
+            log.info(f"Couldn't warm up the local model {model}; the first message will load it: {e!r}")
+            return
+        log.info(f"Local model {model} is loaded and ready ({seconds:.1f} s)")
 
     def _admit(self, config: AIChatSettings, user_id: int) -> str | None:
         """
@@ -323,16 +426,19 @@ class AIChat(commands.Cog):
                 history.append(types.UserContent(parts=[part]))
         return history
 
-    async def _save_exchange(self, turn: _Turn, reply: str):
+    async def _save_exchange(self, turn: _Turn, reply: str, model: str = ""):
         # One insert for both rows, the question first, so they share a timestamp order and the
-        # (created_at, pk) ordering keeps the pair together.
+        # (created_at, pk) ordering keeps the pair together. The reply keeps the model that wrote it.
         await ChatMessage.objects.abulk_create(
             [
                 ChatMessage(
                     channel_id=turn.channel_id, author_id=turn.author_id, role=ChatMessage.Role.USER,
                     content=turn.history_line,
                 ),
-                ChatMessage(channel_id=turn.channel_id, author_id=None, role=ChatMessage.Role.ASSISTANT, content=reply),
+                ChatMessage(
+                    channel_id=turn.channel_id, author_id=None, role=ChatMessage.Role.ASSISTANT, content=reply,
+                    model=model[: ChatMessage.MODEL_LENGTH],
+                ),
             ]
         )
 
@@ -390,6 +496,9 @@ class AIChat(commands.Cog):
         A local turn runs beside the queue rather than in it, so it and a Google turn in the same
         channel at the same moment don't see each other's exchange. With one local slot (the
         default), local turns are still in order among themselves.
+
+        Every turn that gets this far writes one log line (1.9.0), answered or not: the model that
+        answered, the ones that failed before it, the lookups, tokens and time (TurnUsage.summary).
         """
         if local:
             profile = local_profile(config)
@@ -409,10 +518,23 @@ class AIChat(commands.Cog):
         history.append(current)
 
         usage = TurnUsage()
+        if local:
+            usage.plan = "not asked (local)"
         started = time.monotonic()
         ask = self._ask_local if local else self._ask
+        route = "local" if local else profile.key
         try:
             reply, attachment_path = await ask(config, profile, chain, turn, history, usage)
+        except BaseException as e:
+            # BaseException: the job timeout (the queue's, or the local line's) cancels the turn, and
+            # that is the turn the log most needs to explain. Unloading the cog cancels it too.
+            if isinstance(e, asyncio.CancelledError):
+                why = "was cancelled (job timeout?)"
+            else:
+                why = f"failed ({type(e).__name__})"
+            elapsed = time.monotonic() - started
+            log.warning(f"Turn for {turn.author_name} ({route}) {why} after {elapsed:.1f} s: {usage.summary()}")
+            raise
         finally:
             # The waiting-list door estimates the cloud queue's wait, which local turns don't add to.
             if usage.requests and not local:
@@ -420,8 +542,13 @@ class AIChat(commands.Cog):
 
         # The "tangled up" line is an apology, not an answer; keeping it would only teach the model
         # to repeat it. The question goes too, so retrying doesn't send it twice.
-        if reply != FALLBACK_REPLY:
-            await self._save_exchange(turn, reply)
+        gave_up = reply == FALLBACK_REPLY
+        log.info(
+            f"Turn for {turn.author_name} ({route}) {'gave up' if gave_up else 'done'} in "
+            f"{time.monotonic() - started:.1f} s: {usage.summary()}"
+        )
+        if not gave_up:
+            await self._save_exchange(turn, reply, usage.answered_by or "")
             await self._trim_history(turn.channel_id, max_history)
         return reply, attachment_path
 
@@ -437,7 +564,7 @@ class AIChat(commands.Cog):
         return await run_chat(
             api_key=config.api_key,
             models=chain,
-            system_prompt=_build_system_prompt(config.personality, speaker=turn.author_name),
+            system_prompt=_build_system_prompt(config.personality, speaker=turn.author_name, facts=config.facts),
             history=history,
             discord_id=turn.author_id,
             allow_stats=config.allow_stats_lookup,
@@ -456,6 +583,7 @@ class AIChat(commands.Cog):
             on_usage=self.budget.record_tokens,
             usage=usage,
             decider=self.decider if config.decide_lookups else None,
+            bot_commands=_command_rows(self.bot),
         )
 
     async def _ask_local(
@@ -485,7 +613,7 @@ class AIChat(commands.Cog):
             api_key="",
             client=client,
             models=chain,
-            system_prompt=_build_system_prompt(config.personality, speaker=turn.author_name),
+            system_prompt=_build_system_prompt(config.personality, speaker=turn.author_name, facts=config.facts),
             history=history,
             discord_id=turn.author_id,
             allow_stats=config.allow_stats_lookup,
@@ -497,6 +625,7 @@ class AIChat(commands.Cog):
             estimator=self.estimator,
             on_usage=self.budget.record_tokens,
             usage=usage,
+            bot_commands=_command_rows(self.bot),
         )
 
     async def _ask_cloud(self, config: AIChatSettings, turn: _Turn) -> tuple[str, Path | None]:
@@ -543,16 +672,16 @@ class AIChat(commands.Cog):
             try:
                 return await self._run_local(config, turn)
             except Exception as e:
-                log.warning(f"The local model couldn't answer, asking Google instead: {e!r}")
+                log.warning(f"The local model couldn't answer, asking Google instead: {_brief(e)}")
                 return await self._ask_cloud(config, turn)
         try:
             return await self._ask_cloud(config, turn)
         except Exception as cloud_error:
-            log.warning(f"Google couldn't answer, asking the local model instead: {cloud_error!r}")
+            log.warning(f"Google couldn't answer, asking the local model instead: {_brief(cloud_error)}")
             try:
                 return await self._run_local(config, turn)
             except Exception as e:
-                log.warning(f"The local model couldn't answer either: {e!r}")
+                log.warning(f"The local model couldn't answer either: {_brief(e)}")
                 raise cloud_error from None
 
     async def _converse(

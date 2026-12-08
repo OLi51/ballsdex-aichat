@@ -36,6 +36,9 @@ class ToolContext:
     # Set from the profile: Gemma's small token caps need much shorter lists than Gemini's.
     rows_default: int = 25
     rows_max: int = 100
+    # The bot's own slash commands, {"command": "/name", "description": ...}, read from its command
+    # tree by the cog (1.9.0). Empty leaves list_bot_commands out.
+    commands: list[dict] = field(default_factory=list)
 
     def rows(self, limit, default: int | None = None, cap: int | None = None) -> int:
         """The model's `limit`, or the default, kept within 1 and the cap. Tolerates 25.0 and "25"."""
@@ -328,6 +331,23 @@ async def get_my_balance(ctx: ToolContext) -> dict:
     }
 
 
+async def list_bot_commands(ctx: ToolContext, search: str | None = None) -> dict:
+    """
+    The bot's slash commands with Discord's own descriptions of them (1.9.0).
+
+    Asked "how do I earn more?", a model with no facts about the game made up quests and rewards
+    for catching. The command list is what the bot can actually do, and it's public: Discord shows
+    it to anyone who types a slash. Staff-only commands are left out by the cog.
+    """
+    rows = ctx.commands
+    words = [w for w in (search or "").lower().split() if w]
+    if words:
+        found = [r for r in rows if any(w in f"{r['command']} {r['description']}".lower() for w in words)]
+        # A search that finds nothing gets the whole list: the model's word may just not be the bot's.
+        rows = found or rows
+    return {"results": rows, "count": len(rows)}
+
+
 async def list_special_events() -> dict:
     """
     Every non-hidden special event, each flagged as currently active or not.
@@ -484,6 +504,19 @@ _DECL_EVENTS = types.FunctionDeclaration(
     parameters_json_schema={"type": "object", "properties": {}},
 )
 
+_DECL_COMMANDS = types.FunctionDeclaration(
+    name="list_bot_commands",
+    description="The bot's slash commands and what each does. Use it when someone asks how to do "
+    "something with the bot (earn currency, catch, trade, see their collection) or what a command is, "
+    "instead of guessing.",
+    parameters_json_schema={
+        "type": "object",
+        "properties": {
+            "search": {"type": "string", "description": "Optional words to look for in names and descriptions."}
+        },
+    },
+)
+
 _DECL_BALL_INFO = types.FunctionDeclaration(
     name="get_ball_info",
     description="Stats of one released collectible: rarity (lower is rarer), attack, health, ability.",
@@ -521,8 +554,16 @@ _DECL_IMAGE = types.FunctionDeclaration(
     },
 )
 
-_CTX_AWARE = {"get_my_collection", "get_my_instances", "get_my_balance", "get_ball_image", "search_collectibles"}
+_CTX_AWARE = {
+    "get_my_collection",
+    "get_my_instances",
+    "get_my_balance",
+    "get_ball_image",
+    "search_collectibles",
+    "list_bot_commands",
+}
 _HANDLERS = {
+    "list_bot_commands": list_bot_commands,
     "get_my_collection": get_my_collection,
     "get_my_instances": get_my_instances,
     "get_my_balance": get_my_balance,
@@ -539,6 +580,7 @@ def build_tools(
     allow_events: bool = False,
     rows_default: int = 25,
     rows_max: int = MAX_COLLECTION_ROWS,
+    commands: bool = False,
 ) -> tuple[list[types.FunctionDeclaration], set[str]]:
     """
     Build the tool set for a request based on the owner's settings.
@@ -551,9 +593,12 @@ def build_tools(
     leaking details, images, or unannounced events.
 
     `rows_default`/`rows_max` go into the list tools' descriptions; pass the same values to the
-    ToolContext so what the model is told matches what it gets.
+    ToolContext so what the model is told matches what it gets. `commands` adds the bot's command
+    list, public information, when the caller has it to give (ToolContext.commands).
     """
     decls = [_decl_collection(rows_default, rows_max), _decl_instances(rows_default, rows_max)]
+    if commands:
+        decls.append(_DECL_COMMANDS)
     if allow_events:
         decls.append(_DECL_EVENTS)
     if settings.currency_enabled:

@@ -53,6 +53,8 @@ class RateLimiter:
         self._last_call = float("-inf")
         self._blocked_until = float("-inf")
         self._aside_until = float("-inf")
+        # Server-side failures in a row, for how long the next set_aside lasts (client.SET_ASIDE_STEPS).
+        self.strikes = 0
         # [timestamp, tokens] per request still inside the window; lists, so settle() can fix one.
         self._window: deque[list[float]] = deque()
         self.set_rate(requests_per_minute, tokens_per_minute)
@@ -145,6 +147,11 @@ class RateLimiter:
         same failures, so they are all still tried at once, in the usual order.
         """
         self._aside_until = max(self._aside_until, time.monotonic() + seconds)
+
+    def recovered(self):
+        """It answered: back in the usual order, and the next failure counts from the first step."""
+        self.strikes = 0
+        self._aside_until = float("-inf")
 
     @property
     def is_aside(self) -> bool:
