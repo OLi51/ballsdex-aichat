@@ -14,7 +14,7 @@ from google.genai import types
 from .decide import Decider, Plan, lookup_note, note_overhead
 from .gemini_queue import ModelLimiters, RequestTooLargeError
 from .profiles import Profile
-from .quota import LOCAL_PREFIX, is_daily_quota_error, retry_delay
+from .quota import is_daily_quota_error, model_name, retry_delay
 from .tokens import TokenEstimator, data_tokens, request_tokens, text_tokens
 from .tools import ToolContext, build_tools, dispatch, shrink_result
 
@@ -192,7 +192,7 @@ def thinking_config(model: str) -> types.ThinkingConfig | None:
     """The thinking level to ask `model` for, or None for the model's own default."""
     if model in _THINKING_REFUSED:
         return None
-    name = model.lower().removeprefix(LOCAL_PREFIX)
+    name = model_name(model).lower()
     for pattern, level in THINKING_LEVELS.items():
         if re.search(pattern, name):
             return types.ThinkingConfig(thinking_level=level)

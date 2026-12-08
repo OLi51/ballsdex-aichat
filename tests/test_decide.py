@@ -23,7 +23,7 @@ from google.genai import types
 from google.genai.decisions import ChoiceAnswer, NoulAnswer
 
 import aichat.ext.client as client_mod
-import aichat.ext.cog as cog_mod
+import aichat.ext.routing as routing
 import aichat.ext.decide as decide_mod
 from aichat.ext.decide import (
     CONFIDENT,
@@ -268,8 +268,12 @@ async def test_a_blocked_input_is_left_to_function_calling(server, lookups):
 
 
 async def test_the_planned_lookup_is_cut_to_fit_gemmas_request_cap(server, monkeypatch):
-    fast = dataclasses.replace(GEMMA_PROFILE, requests_per_minute=60_000, tokens_per_minute=None)
-    monkeypatch.setattr(cog_mod, "resolve", lambda config: fast)
+    real = routing.lane_profile
+    monkeypatch.setattr(
+        routing,
+        "lane_profile",
+        lambda *a: dataclasses.replace(real(*a), requests_per_minute=60_000, tokens_per_minute=None, rates={}),
+    )
     rows = [{"name": f"Card {i}", "count": i, "rarity": 1.234, "attack": 1000 + i} for i in range(500)]
 
     async def big(name, args, ctx):

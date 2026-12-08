@@ -12,6 +12,7 @@ import asyncio
 import datetime
 import logging
 import time
+from typing import Callable
 
 from asgiref.sync import sync_to_async
 from django.db.models import F
@@ -155,8 +156,17 @@ UNMETERED_MODELS = frozenset({"gemini-decision-1"})
 LOCAL_PREFIX = "local:"
 
 
+def model_name(key: str) -> str:
+    """The model's own name in a Daily usage key: "gemma4:e4b" from "local:gemma4:e4b"."""
+    return key.split(":", 1)[1] if ":" in key else key
+
+
 def is_unmetered(model: str) -> bool:
-    return model in UNMETERED_MODELS or model.startswith(LOCAL_PREFIX)
+    """
+    True for what daily_request_budget doesn't count: Gemini Decision 1, and every step that isn't
+    Google's, which Daily usage records as "<provider>:<model>" (Google's model IDs have no colon).
+    """
+    return model in UNMETERED_MODELS or ":" in model
 
 
 class DailyBudget:
@@ -239,17 +249,22 @@ class DailyBudget:
         """Requests sent to this model today, as of the last refresh plus this process's own."""
         return self._per_model.get(model, 0)
 
-    def stopped(self, chain: list[str], daily_stop: int | None) -> set[str]:
+    def stopped(self, chain: list[str], daily_stop: "int | None | Callable[[str], int | None]") -> set[str]:
         """
-        Models in `chain` that have reached the profile's daily stop.
+        Models in `chain` that have reached their daily stop: one for all, or each model's own
+        (a function of the model, such as Profile.stop_for).
 
         The stop sits a little under Google's own daily quota. A model past it is left alone until
         Pacific midnight rather than tried last: unlike the exhausted flag, this is our own count,
         not a guess from one response, and the margin is there for whatever else uses the key.
         """
-        if not daily_stop:
-            return set()
-        return {m for m in chain if self.used(m) >= daily_stop}
+        stop_for = daily_stop if callable(daily_stop) else (lambda _model: daily_stop)
+        stopped = set()
+        for model in chain:
+            stop = stop_for(model)
+            if stop and self.used(model) >= stop:
+                stopped.add(model)
+        return stopped
 
     def chain_spent(self, chain: list[str]) -> bool:
         """

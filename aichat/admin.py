@@ -1,75 +1,60 @@
 from django.contrib import admin
 
-from .models import AIChatSettings, ChatMessage, DailyUsage
+from .models import AIChatSettings, ChatMessage, DailyUsage, Fact, Provider, Route, Step, Turn
 
 
 @admin.register(AIChatSettings)
 class AIChatSettingsAdmin(admin.ModelAdmin):
     fieldsets = (
+        (None, {"fields": ("enabled",)}),
         (
-            None,
+            "Conversation",
             {
                 "fields": (
-                    "enabled",
-                    "profile",
-                    "api_key",
                     "personality",
-                    "facts",
                     "max_history",
+                    "history_tokens",
+                    "reply_length",
+                    "answer_mentions",
+                    "answer_replies",
+                    "dm_mode",
                     "allowed_channel_ids",
                 )
             },
         ),
         (
-            "Quota protection",
-            {
-                "fields": ("user_cooldown_seconds", "max_wait_seconds", "daily_request_budget"),
-                "description": "How hard the bot is allowed to lean on your API key. The Gemini and Gemma "
-                "profiles set their own per-minute and per-day limits; these apply on top, to every profile. "
-                "See Daily usage for what it has actually spent.",
-            },
-        ),
-        (
-            "Lookup planning",
-            {
-                "fields": ("decide_lookups",),
-                "description": "Gemini Decision 1 picks the lookup before the chat model runs, from a quota of "
-                "its own. Its requests show in Daily usage as gemini-decision-1 and don't count against "
-                "daily_request_budget.",
-            },
-        ),
-        (
-            "Local model",
+            "Lookups (each only reads; aichat never changes game data)",
             {
                 "fields": (
-                    "local_mode",
-                    "local_base_url",
-                    "local_model",
-                    "local_api_key",
-                    "local_context_tokens",
-                    "local_max_concurrent",
-                    "local_timeout_seconds",
-                    "local_requests_per_minute",
-                    "local_daily_limit",
-                ),
-                "description": "A model running on your own machine, through any OpenAI-compatible server "
-                "(Ollama, LM Studio, llama.cpp, vLLM), or a hosted gateway such as OpenRouter or ZenMux. Its "
-                "requests show in Daily usage as local:<model> and don't count against daily_request_budget: "
-                "for a hosted gateway, set its own per-minute and per-day limits here. See the README for "
-                "which models suit which hardware, and how to reach the server from Docker.",
+                    "allow_commands_lookup",
+                    "allow_stats_lookup",
+                    "allow_artwork",
+                    "allow_special_events",
+                    "allow_web_search",
+                    "decide_lookups",
+                    "decide_threshold",
+                    "small_context",
+                    "tool_rounds",
+                    "rows_default",
+                    "rows_max",
+                )
             },
         ),
         (
-            "Custom profile",
+            "Limits",
             {
-                "fields": ("model", "fallback_models", "requests_per_minute"),
-                "description": "Only used when the profile is Custom. The built-in profiles ignore these.",
+                "fields": (
+                    "user_cooldown_seconds",
+                    "max_wait_seconds",
+                    "daily_request_budget",
+                    "backoff_minutes",
+                    "headroom_percent",
+                    "daily_stop_percent",
+                ),
+                "description": "The steps' own limits are on each route. See Daily usage for what it has spent.",
             },
         ),
-        (
-            "Data exposure (off by default — avoid leaking rare/unreleased collectibles)",
-            {"fields": ("allow_stats_lookup", "allow_artwork", "allow_special_events", "allow_web_search")},
-        ),
+        ("Advanced", {"fields": ("overrides",), "classes": ("collapse",)}),
     )
 
     def has_add_permission(self, request):
@@ -101,3 +86,49 @@ class ChatMessageAdmin(admin.ModelAdmin):
     list_filter = ("role", "model")
     search_fields = ("channel_id", "author_id", "content", "model")
     ordering = ("-created_at",)
+
+
+@admin.register(Provider)
+class ProviderAdmin(admin.ModelAdmin):
+    list_display = ("name", "kind", "base_url", "timeout_seconds", "max_concurrent", "checked_at")
+    exclude = ("checked_at", "check_result")
+
+
+class StepInline(admin.TabularInline):
+    model = Step
+    extra = 0
+    fields = ("position", "enabled", "provider", "model", "requests_per_minute", "tokens_per_minute",
+              "requests_per_day", "settings")
+    ordering = ("position", "pk")
+
+
+@admin.register(Route)
+class RouteAdmin(admin.ModelAdmin):
+    list_display = ("capability", "enabled", "preset", "pattern")
+    inlines = (StepInline,)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(Fact)
+class FactAdmin(admin.ModelAdmin):
+    list_display = ("title", "mode", "position")
+    list_editable = ("mode", "position")
+
+
+@admin.register(Turn)
+class TurnAdmin(admin.ModelAdmin):
+    """Read-only: what each turn did, without what anyone said."""
+
+    list_display = ("created_at", "capability", "way_in", "outcome", "answered_by", "requests", "seconds")
+    list_filter = ("capability", "outcome", "way_in")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False

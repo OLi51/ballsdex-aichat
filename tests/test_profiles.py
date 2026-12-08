@@ -19,7 +19,7 @@ from fakes import (
 from google.genai import types
 
 import aichat.ext.client as client_mod
-import aichat.ext.cog as cog_mod
+import aichat.ext.routing as routing
 from aichat.ext.client import ChainFailedError, run_chat
 from aichat.ext.cog import BUDGET_SPENT_REPLY, COOLDOWN_REACTION, TOO_BUSY_REPLY, _fit_history
 from aichat.ext.gemini_queue import ModelLimiters
@@ -123,8 +123,10 @@ async def test_a_request_over_the_cap_even_without_tools_is_never_sent():
 async def test_gemma_answers_on_its_third_request_with_short_lists(monkeypatch):
     # Gemma's real pacing (27 a minute: 2.2 s between a turn's requests) is the limiter's business;
     # this is about rounds and list sizes.
-    fast = dataclasses.replace(GEMMA_PROFILE, requests_per_minute=60_000)
-    monkeypatch.setattr(cog_mod, "resolve", lambda config: fast)
+    real = routing.lane_profile
+    monkeypatch.setattr(
+        routing, "lane_profile", lambda *a: dataclasses.replace(real(*a), requests_per_minute=60_000, rates={})
+    )
     cog = await make_cog(profile="gemma")
     gemini = install_gemini(lambda model, contents, config, n: FakeResponse(calls=[call("get_my_collection", limit=100)]))
     await say(cog, ALICE, "list all my cards")
@@ -189,9 +191,9 @@ async def test_the_door_turns_people_away_when_the_wait_is_too_long():
         return FakeResponse(text="ok")
 
     install_gemini(slow)
-    cog.stats.seconds = 100  # turns are taking 100 s each
+    cog.stats("google").seconds = 100  # turns are taking 100 s each
     first = asyncio.create_task(say(cog, ALICE, "hi"))
-    await _wait_until(lambda: cog.queue.turns_ahead == 1)
+    await _wait_until(lambda: cog.queue("google").turns_ahead == 1)
 
     bob = await say(cog, BOB, "me too")
     assert bob.reactions == [COOLDOWN_REACTION]
@@ -216,11 +218,11 @@ async def test_the_door_can_be_turned_off():
         return FakeResponse(text="ok")
 
     gemini = install_gemini(slow)
-    cog.stats.seconds = 1_000
+    cog.stats("google").seconds = 1_000
     first = asyncio.create_task(say(cog, ALICE, "hi"))
-    await _wait_until(lambda: cog.queue.turns_ahead == 1)
+    await _wait_until(lambda: cog.queue("google").turns_ahead == 1)
     second = asyncio.create_task(say(cog, BOB, "me too"))
-    await _wait_until(lambda: cog.queue.turns_ahead == 2)
+    await _wait_until(lambda: cog.queue("google").turns_ahead == 2)
     gate.set()
     await asyncio.gather(first, second)
     assert len(gemini.requests) == 2
@@ -230,9 +232,9 @@ async def test_the_door_can_be_turned_off():
 async def test_turns_teach_the_door_how_long_they_take():
     cog = await make_cog()
     replies()
-    before = cog.stats.requests
+    before = cog.stats("google").requests
     await say(cog, ALICE, "hi")
-    assert cog.stats.requests != before  # one request, against a prior of 1.5
+    assert cog.stats("google").requests != before  # one request, against a prior of 1.5
     cog.cog_unload()
 
 
@@ -254,7 +256,7 @@ async def test_a_per_minute_429_benches_the_model_for_a_while():
     gemini = install_gemini(lambda model, *a: err429(per_day=False) if model == "primary" else FakeResponse(text="ok"))
     await say(cog, ALICE, "hi")
     assert gemini.models == ["primary", "fallback"]
-    assert cog.queue.limiters.get("primary").wait_time() > 5
+    assert cog.queue("google").limiters.get("primary").wait_time() > 5
     # The next turn starts on the fallback instead of collecting another 429.
     await say(cog, BOB, "hi")
     assert gemini.models[2:] == ["fallback"]
@@ -269,7 +271,7 @@ async def test_a_server_error_sets_the_model_aside_without_making_anyone_wait():
     gemini = install_gemini(lambda model, *a: api_error(503) if model == "primary" else FakeResponse(text="ok"))
     await say(cog, ALICE, "hi")
     assert gemini.models == ["primary", "fallback"]
-    primary = cog.queue.limiters.get("primary")
+    primary = cog.queue("google").limiters.get("primary")
     assert primary.is_aside and primary.wait_time() == 0
     # The next turn starts on the fallback instead of waiting on a model that is having a bad minute.
     await say(cog, BOB, "hi")
@@ -282,7 +284,7 @@ async def test_a_timeout_sets_the_model_aside():
     gemini = install_gemini(lambda model, *a: asyncio.TimeoutError() if model == "primary" else FakeResponse(text="ok"))
     await say(cog, ALICE, "hi")
     assert gemini.models == ["primary", "fallback"]
-    assert cog.queue.limiters.get("primary").is_aside
+    assert cog.queue("google").limiters.get("primary").is_aside
     await say(cog, BOB, "hi")
     assert gemini.models[2:] == ["fallback"]
     cog.cog_unload()

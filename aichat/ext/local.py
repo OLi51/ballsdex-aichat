@@ -7,19 +7,15 @@ speaks that format but looks like google-genai's client to run_chat (client.aio.
 generate_content, taking and returning genai types), so the local model gets the same tool loop,
 request cap, result cutting and accounting as Gemini, with none of it written twice.
 
-Where it fits (AIChatSettings.local_mode, routed in the cog):
-- Fallback: Google answers as before, and the local model answers whatever Google can't: a daily
-  limit or budget reached, an error, or a waiting list too long to join.
-- First: the local model answers whenever it has room, and Google takes the overflow and anything
-  the local model fails.
-- No API key at all: the local model answers everything.
+Where it fits (2.0.0): an OpenAI-compatible provider, used by any step of the chat route. Cloud
+first puts it after Google, Local only on its own, and a Custom route anywhere (see routing.py).
 
 Local turns don't go through the cloud queue: a slow reply on a home graphics card would hold up
 every Google turn behind it. They wait in a LocalLine of their own instead.
 
-Requests are recorded in Daily usage as "local:<model>" and don't count against
-daily_request_budget. A hosted gateway has limits of its own, so the settings take a pace and a
-daily limit for it; both are off for a server of your own.
+Requests are recorded in Daily usage as "<provider>:<model>" and don't count against
+daily_request_budget. A hosted gateway has limits of its own, so its steps take a pace and a daily
+limit; both are off for a server of your own.
 """
 
 import asyncio
@@ -28,7 +24,7 @@ import logging
 import re
 import time
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypeVar
+from typing import Any, Awaitable, Callable, TypeVar
 from urllib.parse import urlsplit
 
 import aiohttp  # always there: discord.py depends on it
@@ -36,12 +32,8 @@ from google.genai import errors as genai_errors
 from google.genai import types
 
 from ..addresses import is_own_server  # noqa: F401 (re-exported: the cog imports it from here)
-from .profiles import Profile
-from .quota import LOCAL_PREFIX, BudgetExhaustedError
+from .quota import BudgetExhaustedError, model_name
 from .tokens import request_tokens
-
-if TYPE_CHECKING:
-    from ..models import AIChatSettings
 
 log = logging.getLogger("ballsdex.packages.aichat")
 
@@ -96,11 +88,6 @@ class LocalLimitError(BudgetExhaustedError):
     """The local model has reached the daily limit set for it (local_daily_limit)."""
 
 
-def model_id(config: "AIChatSettings") -> str:
-    """The name the local model is recorded under in Daily usage, and passed around as."""
-    return LOCAL_PREFIX + config.local_model.strip()
-
-
 def chat_url(base_url: str) -> str:
     """
     The chat completions endpoint for an OpenAI-compatible base URL.
@@ -113,34 +100,6 @@ def chat_url(base_url: str) -> str:
     if not urlsplit(base).path:
         base += "/v1"
     return base + "/chat/completions"
-
-
-def local_profile(config: "AIChatSettings") -> Profile:
-    """
-    The limits a local turn runs under, from the settings.
-
-    The request cap leaves a quarter of the context for the reply, history gets a quarter of what's
-    left, and a small context gets Gemma's three rounds and short lookups.
-    """
-    context = config.local_context_tokens
-    cap = context - context // REPLY_SHARE
-    roomy = context >= ROOMY_CONTEXT
-    rounds = 5 if roomy else 3
-    timeout = float(config.local_timeout_seconds)
-    return Profile(
-        key=LOCAL,
-        models=(model_id(config),),
-        requests_per_minute=config.local_requests_per_minute or 60,
-        request_token_cap=cap,
-        daily_stop=config.local_daily_limit or None,
-        history_tokens=max(cap // 4, 500),
-        tool_rounds=rounds,
-        rows_default=25 if roomy else 10,
-        rows_max=100 if roomy else 30,
-        request_timeout=timeout,
-        # Every round may take the whole request timeout; the turn gets that, and a little more.
-        job_timeout=timeout * rounds + 30.0,
-    )
 
 
 def strip_thinking(text: str) -> str:
@@ -278,7 +237,7 @@ class LocalClient:
     """
     google-genai's client, as far as run_chat uses it, over an OpenAI-compatible server.
 
-    `model` arrives as "local:<name>"; the server gets the name.
+    `model` arrives as "<provider>:<name>", as Daily usage counts it; the server gets the name.
     """
 
     def __init__(self, *, base_url: str, api_key: str = "", timeout: float, context_tokens: int):
@@ -294,7 +253,7 @@ class LocalClient:
         system = _system_text(config.system_instruction)
         decls = [d for tool in config.tools or [] for d in tool.function_declarations or []]
         body: dict[str, Any] = {
-            "model": model.removeprefix(LOCAL_PREFIX),
+            "model": model_name(model),
             "messages": to_messages(system, contents),
             "stream": False,
         }
@@ -317,7 +276,7 @@ class LocalClient:
         and loading it again is most of a cold reply's wait.
         """
         body: dict[str, Any] = {
-            "model": model.removeprefix(LOCAL_PREFIX),
+            "model": model_name(model),
             "messages": [{"role": "user", "content": "Hi"}],
             "max_tokens": 1,
             "stream": False,
@@ -379,9 +338,9 @@ class LocalClient:
             _last_truncation_warning = now
             log.warning(
                 f"The local model's server counted {reported} input tokens where about {estimate} were sent, "
-                f"so it is probably cutting requests to a context smaller than local_context_tokens "
+                f"so it is probably cutting requests to a context smaller than the provider's context setting "
                 f"({self.context_tokens}). For Ollama, set OLLAMA_CONTEXT_LENGTH to at least that on the "
-                f"Ollama server, or lower local_context_tokens."
+                f"Ollama server, or lower the provider's context."
             )
 
 

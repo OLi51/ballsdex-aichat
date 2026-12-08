@@ -1,62 +1,67 @@
 """The 1.6.0 caps on their own: profiles, token estimates, the token window, and the waiting-list estimate."""
 
-import importlib
 import math
 
 import pytest
 
-from django.apps import apps as django_apps
-
 from aichat.ext.gemini_queue import ModelLimiters, RateLimiter, RequestTooLargeError, TurnStats
-from aichat.ext.profiles import CUSTOM, GEMINI_PROFILE, GEMMA_PROFILE, resolve
+from aichat.ext.profiles import GEMINI_PROFILE, GEMMA_PROFILE
 from aichat.ext.tokens import TokenEstimator, text_tokens
 from aichat.models import AIChatSettings
+from fakes import lane_profile_of
 
 
-def test_built_in_profiles_ignore_the_custom_fields():
-    row = AIChatSettings(profile="gemma", model="something-else", fallback_models="", requests_per_minute=999)
-    assert resolve(row) is GEMMA_PROFILE
-    assert resolve(AIChatSettings(profile="gemini")) is GEMINI_PROFILE
+def _same_caps(profile, built_in):
+    """Everything 1.x's built-in profile set, but the per-minute pace (now the headroom's)."""
+    assert profile.models == built_in.models
+    assert all(profile.stop_for(m) == built_in.daily_stop for m in profile.models)
+    for name in ("request_token_cap", "history_tokens", "tool_rounds", "rows_default", "rows_max",
+                 "request_timeout", "job_timeout"):
+        assert getattr(profile, name) == getattr(built_in, name), name
 
 
-def test_custom_profile_is_the_admins_chain_and_rate():
-    row = AIChatSettings(profile="custom", model="a", fallback_models="b;c", requests_per_minute=0)
-    profile = resolve(row)
-    assert (profile.key, profile.models, profile.requests_per_minute) == (CUSTOM, ("a", "b", "c"), 1)
+def test_the_gemini_preset_runs_as_the_1x_gemini_profile():
+    profile = lane_profile_of(api_key="k", profile="gemini")
+    _same_caps(profile, GEMINI_PROFILE)
+    assert (profile.requests_per_minute, profile.tokens_per_minute) == (13, 225_000)
+
+
+def test_the_gemma_preset_runs_as_the_1x_gemma_profile():
+    profile = lane_profile_of(api_key="k", profile="gemma")
+    _same_caps(profile, GEMMA_PROFILE)
+    assert (profile.requests_per_minute, profile.tokens_per_minute) == (27, 14_400)
+    assert profile.max_request_tokens == 12_000
+
+
+def test_a_1x_custom_profile_is_the_admins_chain_and_rate():
+    profile = lane_profile_of(api_key="k", profile="custom", model="a", fallback_models="b;c", requests_per_minute=0)
+    assert (profile.models, profile.requests_per_minute) == (("a", "b", "c"), 1)
     # 1.5.1's behaviour: nothing metered but requests.
-    assert (profile.tokens_per_minute, profile.max_request_tokens, profile.daily_stop, profile.history_tokens) == (
-        None,
-        None,
-        None,
-        None,
-    )
+    assert (profile.tokens_per_minute, profile.max_request_tokens, profile.history_tokens) == (None, None, None)
+    assert all(profile.stop_for(m) is None for m in profile.models)
+    assert (profile.tool_rounds, profile.rows_default, profile.rows_max) == (5, 25, 100)
 
 
 def test_every_cap_stays_under_googles_limits():
     # Google's free tier per model: Flash-Lite 15 RPM / 250K TPM / 500 RPD, Gemma 4 30 / 16K / 14,400.
-    for profile, (rpm, tpm, rpd) in ((GEMINI_PROFILE, (15, 250_000, 500)), (GEMMA_PROFILE, (30, 16_000, 14_400))):
+    for name, (rpm, tpm, rpd) in (("gemini", (15, 250_000, 500)), ("gemma", (30, 16_000, 14_400))):
+        profile = lane_profile_of(api_key="k", profile=name)
         assert profile.requests_per_minute < rpm
         assert profile.tokens_per_minute < tpm
-        assert profile.daily_stop < rpd
+        assert all(profile.stop_for(m) < rpd for m in profile.models)
         assert profile.max_request_tokens <= profile.tokens_per_minute
     # Gemma's history budget leaves most of a request for the system prompt, tools and results.
-    assert GEMMA_PROFILE.history_tokens * 4 < GEMMA_PROFILE.max_request_tokens
+    gemma = lane_profile_of(api_key="k", profile="gemma")
+    assert gemma.history_tokens * 4 < gemma.max_request_tokens
 
 
-def test_migration_puts_untouched_rows_on_the_gemini_profile():
-    migration = importlib.import_module("aichat.migrations.0014_model_profiles")
-    AIChatSettings.objects.all().delete()
-    untouched = AIChatSettings.objects.create(
-        model="gemini-3.5-flash-lite", fallback_models="gemini-3.1-flash-lite", requests_per_minute=12, profile="custom"
-    )
-    changed = AIChatSettings.objects.create(
-        model="gemini-2.5-flash", fallback_models="gemini-3.1-flash-lite", requests_per_minute=12, profile="gemini"
-    )
-    migration.pick_profile(django_apps, None)
-    untouched.refresh_from_db()
-    changed.refresh_from_db()
-    assert (untouched.profile, changed.profile) == ("gemini", "custom")
-    AIChatSettings.objects.all().delete()
+def test_the_settings_override_what_the_lane_works_out():
+    config = AIChatSettings(tool_rounds=2, rows_default=50, rows_max=40, history_tokens=900, headroom_percent=50,
+                            daily_stop_percent=80)
+    profile = lane_profile_of(config, api_key="k", profile="gemini")
+    assert (profile.tool_rounds, profile.rows_default, profile.rows_max, profile.history_tokens) == (2, 40, 40, 900)
+    assert (profile.requests_per_minute, profile.tokens_per_minute) == (7, 125_000)
+    assert profile.stop_for("gemini-3.5-flash-lite") == 400
 
 
 def test_digits_are_counted_one_by_one():

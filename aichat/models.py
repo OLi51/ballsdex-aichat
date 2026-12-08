@@ -10,11 +10,8 @@ COLON_IDS_RE = RegexValidator(r"^(\d{17,21}(;\d{17,21})*)?$", message="The IDs m
 # Not URLValidator: it refuses a bare host name such as a Docker Compose service ("http://ollama:11434").
 LOCAL_URL_RE = RegexValidator(r"^(https?://\S+)?$", message="Start the address with http:// or https://")
 
-# Pinned facts ride along with every request, so they are kept to roughly 500 tokens.
+# A fact's text: an Always fact rides along with every request, so each is kept to roughly 500 tokens.
 FACTS_MAX_LENGTH = 2000
-
-# Daily usage records the local model as "local:<name>", in a 64-character column.
-LOCAL_MODEL_MAX_LENGTH = 58
 
 DEFAULT_PERSONALITY = (
     "You are a warm, witty companion. You chat naturally like a friend, not like a corporate "
@@ -30,69 +27,10 @@ class AIChatSettings(models.Model):
     Singleton configuration for the AI chat package, editable from the admin panel.
     """
 
-    class LocalMode(models.TextChoices):
-        OFF = "off", "Off"
-        FALLBACK = "fallback", "Fallback (when Google can't answer)"
-        FIRST = "first", "First (Google takes the overflow)"
-
-    class Profile(models.TextChoices):
-        GEMINI = "gemini", "Gemini Flash-Lite (best replies, about 950 requests a day)"
-        GEMMA = "gemma", "Gemma 4 (busy bots, about 27,000 requests a day, slower)"
-        CUSTOM = "custom", "Custom (your own models and rate, below)"
-
     enabled = models.BooleanField(default=False, help_text="Master switch for the AI chat feature.")
-    profile = models.CharField(
-        max_length=16,
-        choices=Profile.choices,
-        default=Profile.GEMINI,
-        help_text="Which models answer, and every limit that keeps them inside Google's free tier. Gemini: "
-        "3.5 Flash-Lite, then 3.1 Flash-Lite, at most 475 requests a day each. Gemma: Gemma 4 26B and 31B, "
-        "at most 13,680 requests a day each, but only 14K input tokens a minute each, so replies are shorter "
-        "on context, lookups return fewer rows, and busy moments mean waiting. Both share the work between "
-        "their two models. Custom uses the model, fallback models and requests-per-minute fields below "
-        "instead, with no token limits: for paid keys and other setups.",
-    )
-    api_key = models.CharField(
-        max_length=200,
-        blank=True,
-        default="",
-        help_text="Google AI Studio API key (aistudio.google.com/apikey). Free tier, no credit card needed. "
-        "Required, unless a local model answers every message (see Local model).",
-    )
-    model = models.CharField(
-        max_length=64,
-        default="gemini-3.5-flash-lite",
-        help_text="Custom profile only. Primary Gemini model ID used for chat (see ai.google.dev/gemini-api/docs/models). "
-        "gemini-3.5-flash-lite is a meaningfully better model than 3.1 Flash-Lite (notably stronger on "
-        "coding/agentic and long-context benchmarks per Google's own release) with the SAME free-tier limits "
-        "— ~500 requests/day at 15/min, versus ~20/day for the full Flash models. If this returns a 404, the "
-        "ID has changed — copy the exact one from Google AI Studio (model IDs get retired over time; e.g. "
-        "gemini-2.5-flash-lite is already gone).",
-    )
-    fallback_models = models.TextField(
-        blank=True,
-        default="gemini-3.1-flash-lite",
-        help_text="Custom profile only. Semicolon-separated backup model IDs, tried in order if the primary fails or "
-        "hits its quota. "
-        "Each free model has its own separate daily allowance, so a backup both survives an outdated primary "
-        "ID and stacks extra daily capacity. gemini-3.1-flash-lite has the exact same free-tier limits as the "
-        "default primary model (~500/day, 15/min) and its own separate quota, so this roughly doubles daily "
-        "headroom for free — it's simply a slightly weaker model, which is fine for overflow. Clear it if you "
-        "don't want that; only add IDs you've confirmed exist on your "
-        "account.",
-    )
     personality = models.TextField(
         default=DEFAULT_PERSONALITY,
         help_text="System prompt describing the bot's personality and how it should behave.",
-    )
-    facts = models.TextField(
-        blank=True,
-        default="",
-        max_length=FACTS_MAX_LENGTH,
-        help_text="Facts about this bot and server that the AI should know, sent with every message: how to "
-        "earn the currency, what the main commands do, server rules, what's on this week. Without them it "
-        "guesses how the game works, and gets it wrong. Plain sentences or a short list; keep it short, as "
-        "every request carries it. Empty sends nothing.",
     )
     max_history = models.PositiveIntegerField(
         default=12,
@@ -101,16 +39,6 @@ class AIChatSettings(models.Model):
         "counts actual bot conversations, so 12 ≈ 6 back-and-forth exchanges). Minimum 1: just the message "
         "itself, no memory. Higher means better memory but more tokens per reply — the main cost lever if "
         "you move to a paid tier.",
-    )
-    requests_per_minute = models.PositiveIntegerField(
-        default=12,
-        help_text="Custom profile only. Max Gemini API requests per minute PER MODEL, across every server this bot "
-        "is in. Keep it "
-        "a bit under your API key's actual quota (the free tier is 15/min). The free tier meters each model "
-        "separately, so a primary plus one fallback gives you two independent buckets — the bot prefers the "
-        "primary and only spills over to a fallback when the primary's bucket is busy. Note this counts API "
-        "requests, not replies: one reply costs one request, plus one more for each round of tool use, so a "
-        "reply that looks something up typically costs 2. Raise this if you're on a paid plan.",
     )
     user_cooldown_seconds = models.PositiveIntegerField(
         default=10,
@@ -181,74 +109,6 @@ class AIChatSettings(models.Model):
         "automatically retries without search rather than failing.",
     )
 
-    # A model on the owner's own machine, through any OpenAI-compatible server (Ollama, LM Studio,
-    # llama.cpp, vLLM). See ext/local.py.
-    local_mode = models.CharField(
-        max_length=16,
-        choices=LocalMode.choices,
-        default=LocalMode.OFF,
-        help_text="When the local model below answers. Fallback: whenever Google can't (a daily limit or "
-        "budget reached, an error, the waiting list too long). First: the local model answers whenever it has "
-        "room, and Google takes the rest and anything it fails. Without an API key, the local model answers "
-        "everything, whichever of the two is chosen.",
-    )
-    local_base_url = models.CharField(
-        max_length=200,
-        blank=True,
-        default="",
-        validators=(LOCAL_URL_RE,),
-        help_text="The server's OpenAI-compatible address, such as http://host.docker.internal:11434/v1 for "
-        "Ollama on the machine running the bot's Docker containers. An address with no path gets /v1 added. "
-        "Hosted gateways work too: https://openrouter.ai/api/v1 or https://zenmux.ai/api/v1, with their key "
-        "below and the limits below set.",
-    )
-    local_model = models.CharField(
-        max_length=LOCAL_MODEL_MAX_LENGTH,
-        blank=True,
-        default="",
-        help_text="The model's name on that server, exactly as it lists it (for Ollama, as in `ollama list`, "
-        "such as gemma4:e4b).",
-    )
-    local_api_key = models.CharField(
-        max_length=200,
-        blank=True,
-        default="",
-        help_text="Only if the server asks for one: a hosted gateway's key, or vLLM started with --api-key. "
-        "Ollama and LM Studio don't.",
-    )
-    local_context_tokens = models.PositiveIntegerField(
-        default=8192,
-        validators=(MinValueValidator(2048),),
-        help_text="The context size the server runs the model with, in tokens. aichat keeps each request a "
-        "quarter under it, leaving the rest for the reply. Ollama's own default is smaller than most models "
-        "allow: set OLLAMA_CONTEXT_LENGTH on the Ollama server to at least this, or it quietly cuts the "
-        "start off long requests.",
-    )
-    local_max_concurrent = models.PositiveIntegerField(
-        default=1,
-        validators=(MinValueValidator(1),),
-        help_text="How many replies the local model works on at once. One suits a single graphics card; "
-        "raise it only if the server runs requests in parallel (OLLAMA_NUM_PARALLEL, vLLM).",
-    )
-    local_requests_per_minute = models.PositiveIntegerField(
-        default=0,
-        help_text="0 for a server of your own. For a hosted gateway (OpenRouter, ZenMux), stay under its "
-        "limit: OpenRouter allows 20 a minute on its free models.",
-    )
-    local_daily_limit = models.PositiveIntegerField(
-        default=0,
-        help_text="Requests a day before aichat stops asking this model until Pacific midnight; Google "
-        "answers instead, if there is a key. 0 for a server of your own. For a hosted gateway, stay under its "
-        "daily limit (OpenRouter's free models: 50 a day, or 1,000 with credits bought) or your spending "
-        "limit.",
-    )
-    local_timeout_seconds = models.PositiveIntegerField(
-        default=120,
-        validators=(MinValueValidator(10),),
-        help_text="How long one request to the local model may take. Generous by default: a large model on a "
-        "home graphics card can take a minute over a long reply, and the first request after a while also "
-        "loads the model.",
-    )
 
     # 2.0.0: the chat itself (Conversation tab). Models and limits moved to Provider, Route and Step.
     class ReplyLength(models.TextChoices):
@@ -345,40 +205,10 @@ class AIChatSettings(models.Model):
     def __str__(self) -> str:
         return "AI chat settings"
 
-    def clean(self):
-        super().clean()
-        if self.local_mode != self.LocalMode.OFF:
-            missing = {
-                name: "Needed when a local model is on."
-                for name in ("local_base_url", "local_model")
-                if not getattr(self, name).strip()
-            }
-            if missing:
-                raise ValidationError(missing)
-
-    @property
-    def local_ready(self) -> bool:
-        """True when a local model is switched on and has an address and a model name."""
-        return (
-            self.local_mode != self.LocalMode.OFF
-            and bool(self.local_base_url.strip())
-            and bool(self.local_model.strip())
-        )
-
     @cached_property
     def allowed_channels(self) -> list[int]:
         return [] if not self.allowed_channel_ids else [int(x) for x in self.allowed_channel_ids.split(";") if x]
 
-    @cached_property
-    def model_chain(self) -> list[str]:
-        """Primary model followed by any fallbacks, de-duplicated, empties dropped."""
-        raw = [self.model] + [m.strip() for m in (self.fallback_models or "").replace(",", ";").split(";")]
-        seen: list[str] = []
-        for m in raw:
-            m = m.strip()
-            if m and m not in seen:
-                seen.append(m)
-        return seen
 
 
 class DailyUsage(models.Model):
@@ -576,12 +406,17 @@ class Route(models.Model):
     enabled = models.BooleanField(default=False, help_text="Chat follows the master switch instead.")
     preset = models.CharField(max_length=16, choices=Preset.choices, default=Preset.CUSTOM)
     pattern = models.CharField(max_length=16, choices=Pattern.choices, default=Pattern.PRIORITY)
+    class ThenPreset(models.TextChoices):
+        GEMINI = presets.GEMINI, "Gemini (free)"
+        GEMMA = presets.GEMMA, "Gemma (free)"
+
     then_preset = models.CharField(
         max_length=16,
-        choices=Preset.choices,
+        choices=ThenPreset.choices,
         blank=True,
         default="",
-        help_text="Chat: when every step fails, try this preset's steps before giving up.",
+        help_text="Chat: when every step fails, try this preset's models on the first Google provider before "
+        "giving up. Gemma's free tier allows far more requests a day than Gemini's.",
     )
     fail_message = models.TextField(
         blank=True, default="", help_text="What to say when every step fails. Empty: the built-in message."

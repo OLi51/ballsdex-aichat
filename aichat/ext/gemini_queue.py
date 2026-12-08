@@ -180,18 +180,25 @@ class ModelLimiters:
     def __init__(self, requests_per_minute: int = 12, tokens_per_minute: int | None = None):
         self._rpm = max(requests_per_minute, 1)
         self._tpm = tokens_per_minute or None
+        # 2.0.0: each step's own pace, by model. Models not named here get the shared one.
+        self._rates: dict[str, tuple[int, int | None]] = {}
         self._limiters: dict[str, RateLimiter] = {}
 
-    def set_rate(self, requests_per_minute: int, tokens_per_minute: int | None = None):
+    def _rate(self, model: str) -> tuple[int, int | None]:
+        rpm, tpm = self._rates.get(model, (self._rpm, self._tpm))
+        return max(rpm, 1), tpm or None
+
+    def set_rate(self, requests_per_minute: int, tokens_per_minute: int | None = None, rates: dict | None = None):
         self._rpm = max(requests_per_minute, 1)
         self._tpm = tokens_per_minute or None
-        for limiter in self._limiters.values():
-            limiter.set_rate(self._rpm, self._tpm)
+        self._rates = dict(rates or {})
+        for model, limiter in self._limiters.items():
+            limiter.set_rate(*self._rate(model))
 
     def get(self, model: str) -> RateLimiter:
         limiter = self._limiters.get(model)
         if limiter is None:
-            limiter = RateLimiter(self._rpm, self._tpm)
+            limiter = RateLimiter(*self._rate(model))
             self._limiters[model] = limiter
         return limiter
 
@@ -253,7 +260,7 @@ class GeminiQueue:
 
     def configure(self, profile: "Profile"):
         """Pacing and the job timeout for the profile the next turn runs under."""
-        self.set_rate(profile.requests_per_minute, profile.tokens_per_minute)
+        self.limiters.set_rate(profile.requests_per_minute, profile.tokens_per_minute, profile.rates)
         self.job_timeout = profile.job_timeout
 
     def start(self):

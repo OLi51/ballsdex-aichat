@@ -7,12 +7,15 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
+from asgiref.sync import sync_to_async
+
 from google.genai import errors as genai_errors
 from google.genai import types
 
 import aichat.ext.client as client_mod
 from aichat.ext.cog import AIChat
-from aichat.models import AIChatSettings, ChatMessage, DailyUsage
+from aichat import presets
+from aichat.models import AIChatSettings, ChatMessage, DailyUsage, Fact, Provider, Route, Step, Turn
 
 BOT_USER = SimpleNamespace(id=999999999999999999, display_name="TestDex")
 ALLOWED = 111111111111111111
@@ -100,7 +103,13 @@ class FakeGemini:
 
 def install_gemini(script) -> FakeGemini:
     fake = FakeGemini(script)
-    client_mod.genai = SimpleNamespace(Client=lambda **kwargs: fake)
+    fake.keys = []
+
+    def client(**kwargs):
+        fake.keys.append(kwargs.get("api_key"))
+        return fake
+
+    client_mod.genai = SimpleNamespace(Client=client)
     return fake
 
 
@@ -340,25 +349,55 @@ async def make_cog(**settings) -> AIChat:
     """
     A cog over an empty database and a settings row; defaults make every limit a non-issue.
 
-    The custom profile by default, so a test names its own models ("primary", "fallback") and
-    rate; tests of the built-in profiles pass profile="gemini" or "gemma".
+    Takes 1.x-style settings too (profile, api_key, local_mode and the rest of presets.LEGACY_FIELDS),
+    made into providers and steps exactly as migration 0019 makes a 1.x row (presets.from_1x).
+    The custom profile by default, so a test names its own models ("primary", "fallback") and rate;
+    tests of the built-in presets pass profile="gemini" or "gemma".
     """
-    await ChatMessage.objects.all().adelete()
-    await DailyUsage.objects.all().adelete()
-    await AIChatSettings.objects.all().adelete()
-    values = dict(
-        enabled=True,
-        profile="custom",
-        api_key="k",
-        model="primary",
-        fallback_models="fallback",
-        requests_per_minute=60000,
-        user_cooldown_seconds=0,
-        daily_request_budget=0,
-    )
-    values.update(settings)
+    for model in (ChatMessage, DailyUsage, AIChatSettings, Step, Route, Provider, Fact, Turn):
+        await model.objects.all().adelete()
+    legacy = dict(profile="custom", api_key="k", model="primary", fallback_models="fallback", requests_per_minute=60000)
+    values = dict(enabled=True, user_cooldown_seconds=0, daily_request_budget=0)
+    for name, value in settings.items():
+        (legacy if name in presets.LEGACY_FIELDS else values)[name] = value
     await AIChatSettings.objects.acreate(**values)
+    await sync_to_async(presets.write_setup)(
+        presets.from_1x(legacy), Provider=Provider, Route=Route, Step=Step, Fact=Fact
+    )
     return AIChat(FakeBot())
+
+
+def lane_profile_of(config=None, **legacy):
+    """
+    The profile of a 1.x-style setup's first lane, without the database: what a turn on it runs under.
+    """
+    from aichat.ext.routing import ProviderInfo, lane_profile
+
+    setup = presets.from_1x(legacy)
+    first = setup.steps[0].provider
+    spec = next(p for p in setup.providers if p.name == first)
+    provider = Provider(
+        name=spec.name,
+        kind=spec.kind,
+        base_url=spec.base_url,
+        api_key=spec.api_key,
+        timeout_seconds=spec.timeout_seconds,
+        max_concurrent=spec.max_concurrent,
+        context_tokens=spec.context_tokens,
+    )
+    steps = [
+        Step(
+            provider=provider,
+            model=s.model,
+            requests_per_minute=s.requests_per_minute,
+            tokens_per_minute=s.tokens_per_minute,
+            requests_per_day=s.requests_per_day,
+            settings=s.settings,
+        )
+        for s in setup.steps
+        if s.provider == first
+    ]
+    return lane_profile(ProviderInfo.of(provider), steps, config or AIChatSettings())
 
 
 async def stored(channel_id=ALLOWED):

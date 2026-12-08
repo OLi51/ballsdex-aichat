@@ -4,6 +4,8 @@ import importlib
 
 import pytest
 from django.apps import apps
+from django.db import connection
+from django.db.migrations.executor import MigrationExecutor
 
 from aichat import presets
 from aichat.models import AIChatSettings, Fact, Provider, Route, Step
@@ -147,36 +149,56 @@ def _clear():
         model.objects.all().delete()
 
 
-def test_the_migration_writes_the_rows_once():
-    _clear()
-    AIChatSettings.objects.create(
-        api_key="k", profile="gemini", local_mode="fallback", facts="Be nice.", **LOCAL
-    )
-    try:
-        forwards(apps, None)
-        forwards(apps, None)  # run twice: nothing doubles
+BEFORE = [("aichat", "0018_providers_routes_steps")]
+AFTER = [("aichat", "0019_from_1x")]
 
-        assert sorted(Route.objects.values_list("capability", flat=True)) == sorted(presets.CAPABILITIES)
-        chat = Route.objects.get(capability=presets.CHAT)
+
+def _migrate(targets):
+    executor = MigrationExecutor(connection)
+    executor.migrate(targets)
+    return executor.loader.project_state(targets).apps
+
+
+def test_the_migration_turns_a_1x_row_into_providers_steps_and_a_fact():
+    _clear()
+    old = _migrate(BEFORE)
+    try:
+        old.get_model("aichat", "AIChatSettings").objects.create(
+            api_key="k", profile="gemini", local_mode="fallback", facts="Be nice.", **LOCAL
+        )
+        new = _migrate(AFTER)
+        forwards(new, None)  # run again: nothing doubles
+
+        Route_, Step_ = new.get_model("aichat", "Route"), new.get_model("aichat", "Step")
+        assert sorted(Route_.objects.values_list("capability", flat=True)) == sorted(presets.CAPABILITIES)
+        chat = Route_.objects.get(capability=presets.CHAT)
         assert chat.preset == presets.CLOUD_FIRST and chat.pattern == presets.PRIORITY
-        steps = list(chat.steps.order_by("position"))
+        steps = Step_.objects.filter(route=chat).order_by("position")
         assert [(s.provider.name, s.model) for s in steps] == [
             ("google", "gemini-3.5-flash-lite"),
             ("google", "gemini-3.1-flash-lite"),
             ("local", "gemma4:e4b"),
         ]
-        assert steps[-1].usage_key == "local:gemma4:e4b"  # the name 1.x counted it under
-        assert steps[0].usage_key == "gemini-3.5-flash-lite"
-        assert Provider.objects.get(name="local").kind == presets.OPENAI
-        assert list(Fact.objects.values_list("text", "mode")) == [("Be nice.", "always")]
+        local = new.get_model("aichat", "Provider").objects.get(name="local")
+        assert (local.kind, local.base_url) == (presets.OPENAI, LOCAL["local_base_url"])
+        Fact_ = new.get_model("aichat", "Fact")
+        assert list(Fact_.objects.values_list("text", "mode")) == [("Be nice.", "always")]
 
-        image = Route.objects.get(capability=presets.IMAGE)
-        assert not image.enabled and not image.steps.exists()
+        image = Route_.objects.get(capability=presets.IMAGE)
+        assert not image.enabled and not Step_.objects.filter(route=image).exists()
         assert (image.per_person_daily, image.bot_daily, image.cooldown_seconds) == (5, 100, 60)
-        song = Route.objects.get(capability=presets.SONG)
+        song = Route_.objects.get(capability=presets.SONG)
         assert (song.per_person_daily, song.bot_daily, song.max_wait_seconds) == (2, 20, 300)
     finally:
+        _migrate(MigrationExecutor(connection).loader.graph.leaf_nodes("aichat"))
         _clear()
+
+
+def test_the_usage_key_is_the_one_1x_counted_under():
+    google = Provider(name="google", kind=presets.GOOGLE)
+    local = Provider(name="local", kind=presets.OPENAI)
+    assert Step(provider=google, model="gemini-3.5-flash-lite").usage_key == "gemini-3.5-flash-lite"
+    assert Step(provider=local, model="gemma4:e4b").usage_key == "local:gemma4:e4b"
 
 
 def test_the_migration_without_a_settings_row_only_makes_the_routes():

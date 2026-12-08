@@ -88,7 +88,7 @@ async def test_a_turn_logs_who_answered_who_failed_and_what_it_cost(caplog, fake
     [line] = _turn_lines(caplog)
     text = line.getMessage()
     assert line.levelno == logging.INFO
-    assert text.startswith("Turn for alice (custom) done in ")
+    assert text.startswith("Turn for alice (google) done in ")
     assert (
         "answered by fallback (after primary 503); 3 requests, lookups get_my_collection, 250 in / 16 out tokens"
         in text

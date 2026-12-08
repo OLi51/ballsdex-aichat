@@ -19,21 +19,11 @@ from settings.models import settings
 from .client import FALLBACK_REPLY, TurnUsage, is_key_error, run_chat
 from .decide import Decider
 from .gemini_queue import GeminiQueue, ModelLimiters, QueueFullError, TurnStats
-from .local import (
-    LOCAL,
-    WARM_UP_SECONDS,
-    LocalBusyError,
-    LocalClient,
-    LocalLimitError,
-    LocalLine,
-    is_own_server,
-    local_profile,
-    model_id,
-)
-from .profiles import Profile, resolve
+from .local import WARM_UP_SECONDS, LocalBusyError, LocalClient, LocalLimitError, LocalLine
 from .quota import BudgetExhaustedError, ChainExhaustedError, DailyBudget, UserCooldown
+from .routing import ChatRoute, Lane, ProviderInfo, load_chat_route, order_lanes
 from .tokens import TokenEstimator, content_tokens
-from ..models import AIChatSettings, ChatMessage
+from ..models import AIChatSettings, ChatMessage, Fact
 
 if TYPE_CHECKING:
     from ballsdex.core.bot import BallsDexBot
@@ -263,6 +253,13 @@ async def _send_reply(send: Callable[..., Awaitable], text: str, attachment_path
         await send(chunk, allowed_mentions=NO_PINGS, **kwargs)
 
 
+async def _always_facts() -> str:
+    """The facts sent with every message (2.0.0: one row each), in their order."""
+    rows = Fact.objects.filter(mode=Fact.Mode.ALWAYS).order_by("position", "pk").values_list("text", flat=True)
+    texts = [text.strip() async for text in rows]
+    return "\n\n".join(t for t in texts if t)
+
+
 def _fit_history(history: list[types.Content], budget: int) -> list[types.Content]:
     """
     The newest messages of `history` that fit in `budget` estimated tokens, oldest first.
@@ -297,7 +294,7 @@ def _brief(exc: BaseException) -> str:
     return repr(exc)
 
 
-def _friendly_error(exc: Exception) -> str:
+def _friendly_error(exc: Exception, fail_message: str = "") -> str:
     """
     What to tell the person, judged from every model that was tried, not just the last one.
 
@@ -311,69 +308,104 @@ def _friendly_error(exc: Exception) -> str:
         return "I can't think right now — my API key isn't being accepted. Let the bot owner know!"
     if any(getattr(e, "code", None) == 429 for e in errors):
         return "I've hit my usage limit for the moment — give me a little while and try again!"
-    return "Something went wrong on my end trying to think of a reply. Try again in a bit?"
+    return fail_message or "Something went wrong on my end trying to think of a reply. Try again in a bit?"
 
 
 class AIChat(commands.Cog):
     """
-    A chatty companion cog: mention the bot or DM it to talk, powered by Gemini, a model of the
-    owner's own, or both (see _answer).
+    A chatty companion cog: mention the bot or DM it to talk. The chat route's steps answer (2.0.0):
+    Google, a model of the owner's own, or both, in the route's order (see routing.py and _answer).
     """
 
     def __init__(self, bot: "BallsDexBot"):
         self.bot = bot
-        # a single queue serializes every Gemini call this bot makes (across every guild
-        # it's in), so a shared API key never gets hit with concurrent requests or bursts
-        # past its per-minute quota. Requests just wait their turn.
-        self.queue = GeminiQueue()
-        self.queue.start()
-        # Quota protection, both configured live from the settings row on each use.
+        # Per provider, by name, made when first used:
+        # - a Google provider's queue, which runs one turn at a time so its key is never hit with
+        #   concurrent requests or bursts past its per-minute quota, and what its turns cost (for the
+        #   waiting-list door);
+        # - an OpenAI-compatible provider's line, so a slow local reply never holds up a Google turn,
+        #   and its pacing, for hosted gateways with a per-minute limit.
+        self._queues: dict[str, GeminiQueue] = {}
+        self._stats: dict[str, TurnStats] = {}
+        self._lines: dict[str, LocalLine] = {}
+        self._local_limiters: dict[str, ModelLimiters] = {}
+        # Quota protection, configured live from the settings row on each use.
         self.cooldown = UserCooldown()
         self.budget = DailyBudget()
         self.decider = Decider(self.budget)
-        # Learned across turns: how far the token estimate is off per model, and what a turn costs
-        # (for the waiting-list door).
+        # Learned across turns: how far the token estimate is off per model.
         self.estimator = TokenEstimator()
-        self.stats = TurnStats()
-        # People with a turn waiting in the queue or being answered. The cooldown alone spaces out
-        # *arrivals*; when a turn takes longer than the cooldown, one person could still stack
-        # several turns in the queue that everyone else then waits behind.
+        # People with a turn waiting or being answered. The cooldown alone spaces out *arrivals*;
+        # when a turn takes longer than the cooldown, one person could still stack several turns
+        # that everyone else then waits behind.
         self._active: set[int] = set()
-        # The local model (local.py): its own line, so a slow local reply never holds up the cloud
-        # queue, and its own pacing, for hosted gateways with a per-minute limit.
-        self.local_line = LocalLine()
-        self.local_limiters = ModelLimiters()
         self._warm_task: asyncio.Task | None = None
+        # Round-robin's count of turns.
+        self._turns = 0
+
+    def queue(self, name: str) -> GeminiQueue:
+        queue = self._queues.get(name)
+        if queue is None:
+            queue = self._queues[name] = GeminiQueue()
+            queue.start()
+        return queue
+
+    def stats(self, name: str) -> TurnStats:
+        return self._stats.setdefault(name, TurnStats())
+
+    def line(self, provider: ProviderInfo) -> LocalLine:
+        line = self._lines.setdefault(provider.name, LocalLine())
+        line.configure(provider.max_concurrent)
+        return line
+
+    def local_limiters(self, name: str) -> ModelLimiters:
+        return self._local_limiters.setdefault(name, ModelLimiters())
 
     async def cog_load(self):
         # A local model on this machine or network is loaded now, while nobody is waiting, rather
         # than by the first message after a restart. Not a hosted gateway: there every request
         # counts, and there is nothing to load.
         config = await AIChatSettings.objects.afirst()
-        if config and config.enabled and config.local_ready and is_own_server(config.local_base_url):
-            self._warm_task = asyncio.create_task(self._warm_up(config))
+        if not config or not config.enabled:
+            return
+        route = await load_chat_route(config)
+        if route is None:
+            return
+        lanes = [lane for lane in route.lanes + route.then if lane.provider.own_server and lane.provider.warm_up]
+        if lanes:
+            self._warm_task = asyncio.create_task(self._warm_up(lanes))
 
     def cog_unload(self):
-        self.queue.stop()
+        for queue in self._queues.values():
+            queue.stop()
         if self._warm_task is not None:
             self._warm_task.cancel()
 
-    async def _warm_up(self, config: AIChatSettings):
-        model = model_id(config)
-        client = LocalClient(
-            base_url=config.local_base_url,
-            api_key=config.local_api_key,
-            timeout=max(float(config.local_timeout_seconds), WARM_UP_SECONDS),
-            context_tokens=config.local_context_tokens,
-        )
-        try:
-            seconds = await client.warm_up(model)
-        except Exception as e:
-            log.info(f"Couldn't warm up the local model {model}; the first message will load it: {e!r}")
-            return
-        log.info(f"Local model {model} is loaded and ready ({seconds:.1f} s)")
+    async def _warm_up(self, lanes: list[Lane]):
+        done: set[str] = set()
+        for lane in lanes:
+            if lane.name in done:
+                continue
+            done.add(lane.name)
+            model = lane.models[0]
+            client = self._client(lane, timeout=max(lane.provider.timeout, WARM_UP_SECONDS))
+            try:
+                seconds = await client.warm_up(model)
+            except Exception as e:
+                log.info(f"Couldn't warm up the local model {model}; the first message will load it: {e!r}")
+                continue
+            log.info(f"Local model {model} is loaded and ready ({seconds:.1f} s)")
 
-    def _admit(self, config: AIChatSettings, user_id: int) -> str | None:
+    @staticmethod
+    def _client(lane: Lane, timeout: float | None = None) -> LocalClient:
+        return LocalClient(
+            base_url=lane.provider.base_url,
+            api_key=lane.provider.api_key,
+            timeout=timeout or lane.profile.request_timeout,
+            context_tokens=lane.provider.context_tokens,
+        )
+
+    def _admit(self, config: AIChatSettings, route: ChatRoute, user_id: int) -> str | None:
         """
         Claim a turn for this person, or say why not. None means admitted.
 
@@ -385,13 +417,13 @@ class AIChat(commands.Cog):
         were, with /chat on a hardcoded decorator — means raising one limit just moves the traffic
         to the other, and the decorator couldn't read the setting anyway.
 
-        The waiting-list door: turns run one at a time, so a busy moment builds a line, and on a
-        free-tier key the line moves at the pace of the quota, not of the model. The tenth person
-        in it would wait minutes for a one-line answer. When the estimated wait (see TurnStats)
-        passes max_wait_seconds, the message is turned away now instead. It doesn't use up the
-        person's cooldown: trying again soon is exactly what they're told to do. With a local model
-        that has room, the message goes to it instead (see _route). With only a local model, the
-        door is the local line's own.
+        The waiting-list door: a Google provider runs one turn at a time, so a busy moment builds a
+        line, and on a free-tier key the line moves at the pace of the quota, not of the model. The
+        tenth person in it would wait minutes for a one-line answer. When every lane is full (a
+        Google line estimated past max_wait_seconds, see TurnStats; a local line with no free slot),
+        the message is turned away now instead. It doesn't use up the person's cooldown: trying
+        again soon is exactly what they're told to do. A route with only local lanes takes a turn
+        while any of its lines has a place to wait.
         """
         self.cooldown.seconds = config.user_cooldown_seconds
         retry_after = self.cooldown.retry_after(user_id)
@@ -400,14 +432,13 @@ class AIChat(commands.Cog):
             return f"Give me a moment to catch up — try again in {math.ceil(retry_after)}s."
         if user_id in self._active:
             return "I'm still working on your last message — give me a moment!"
-        self.local_line.configure(config.local_max_concurrent)
-        if not config.api_key:
-            if not self.local_line.can_wait:
+        if not self._door_open(config, route):
+            google = next((lane for lane in route.lanes if lane.provider.google), None)
+            if google is None:
                 log.info("Waiting list full: every local slot is busy and the line is full")
-                return TOO_BUSY_REPLY
-        elif self._cloud_too_busy(config) and not (config.local_ready and self.local_line.has_room):
-            wait = self._cloud_wait(config)
-            log.info(f"Waiting list full: about {wait:.0f}s for {self.queue.turns_ahead} turns ahead")
+            else:
+                turns = self.queue(google.name).turns_ahead
+                log.info(f"Waiting list full: about {self._wait(config, google):.0f}s for {turns} turns ahead")
             return TOO_BUSY_REPLY
         self.cooldown.stamp(user_id)
         self._active.add(user_id)
@@ -416,17 +447,35 @@ class AIChat(commands.Cog):
     def _release(self, user_id: int):
         self._active.discard(user_id)
 
-    def _cloud_wait(self, config: AIChatSettings) -> float:
-        return self.stats.estimated_wait(self.queue.turns_ahead, resolve(config))
+    def _door_open(self, config: AIChatSettings, route: ChatRoute) -> bool:
+        if any(not self._full(config, lane) for lane in route.lanes):
+            return True
+        if not route.has_google:
+            return any(self.line(lane.provider).can_wait for lane in route.lanes)
+        return False
 
-    def _cloud_too_busy(self, config: AIChatSettings) -> bool:
-        return config.max_wait_seconds > 0 and self._cloud_wait(config) > config.max_wait_seconds
+    def _wait(self, config: AIChatSettings, lane: Lane) -> float:
+        """About how many seconds a turn sent to this lane now would wait before it starts."""
+        if lane.provider.google:
+            return self.stats(lane.name).estimated_wait(self.queue(lane.name).turns_ahead, lane.profile)
+        return 0.0 if self.line(lane.provider).has_room else lane.profile.job_timeout
 
-    async def _get_settings(self) -> AIChatSettings | None:
+    def _full(self, config: AIChatSettings, lane: Lane) -> bool:
+        """A Google lane past the waiting-list door, or a local lane with no free slot."""
+        if lane.provider.google:
+            return config.max_wait_seconds > 0 and self._wait(config, lane) > config.max_wait_seconds
+        return not self.line(lane.provider).has_room
+
+    async def _get_settings(self) -> tuple[AIChatSettings, ChatRoute] | None:
+        """The settings and the chat route, or None when chat is off or has no step to answer with."""
         config = await AIChatSettings.objects.afirst()
-        if not config or not config.enabled or not (config.api_key or config.local_ready):
+        if not config or not config.enabled:
             return None
-        return config
+        self._turns += 1
+        route = await load_chat_route(config, self._turns)
+        if route is None:
+            return None
+        return config, route
 
     async def _build_history(self, channel_id: int, limit: int) -> list[types.Content]:
         """The latest `limit` stored messages of this channel, oldest first."""
@@ -475,40 +524,39 @@ class AIChat(commands.Cog):
         if keep_ids:
             await ChatMessage.objects.filter(channel_id=channel_id).exclude(pk__in=keep_ids).adelete()
 
-    async def _chain(self, config: AIChatSettings, profile: Profile) -> list[str]:
+    async def _chain(self, config: AIChatSettings, lane: Lane) -> list[str]:
         """
-        The models this turn may use, best first, or a BudgetExhaustedError saying why there are none.
+        The lane's models this turn may use, best first, or a BudgetExhaustedError saying why there
+        are none.
 
-        Refreshes today's counts (budget.check), then drops models past the profile's daily stop.
+        A Google lane refreshes today's counts and checks the daily request budget (budget.check);
+        any lane then drops the models past their daily stop.
         """
-        await self.budget.check(config.daily_request_budget)
+        profile = lane.profile
+        if lane.provider.google:
+            await self.budget.check(config.daily_request_budget)
+        elif any(profile.daily_stops.values()):
+            await self.budget.refresh()
         chain = list(profile.models)
-        stopped = self.budget.stopped(chain, profile.daily_stop)
+        stopped = self.budget.stopped(chain, profile.stop_for)
         if stopped:
             chain = [m for m in chain if m not in stopped]
             if not chain:
-                raise BudgetExhaustedError(f"every model has reached the daily stop of {profile.daily_stop} requests")
-        if self.budget.chain_spent(chain):
+                if lane.provider.google:
+                    raise BudgetExhaustedError("every model has reached its daily stop")
+                raise LocalLimitError(f"{lane.name} has reached the daily limit of its steps")
+        if lane.provider.google and self.budget.chain_spent(chain):
             raise ChainExhaustedError("every model in the chain has spent its daily quota")
         return chain
 
-    async def _local_chain(self, profile: Profile) -> list[str]:
-        """The local model, or a LocalLimitError once it has reached its daily limit."""
-        chain = list(profile.models)
-        if profile.daily_stop:
-            await self.budget.refresh()
-            if self.budget.stopped(chain, profile.daily_stop):
-                raise LocalLimitError(f"the local model has reached its daily limit of {profile.daily_stop} requests")
-        return chain
-
-    async def _run_turn(self, config: AIChatSettings, turn: _Turn, local: bool = False) -> tuple[str, Path | None]:
+    async def _run_turn(self, config: AIChatSettings, lane: Lane, turn: _Turn) -> tuple[str, Path | None]:
         """
-        One whole turn, run as a single queue job (or, for the local model, in its own line).
+        One whole turn on one lane, run as a single job in its provider's queue or line.
 
-        Everything that depends on what came before happens here, in the queue's single worker,
+        Everything that depends on what came before happens here, when the turn actually starts,
         rather than when the message arrived:
-        - The budget is checked when the turn actually starts. Checked at arrival, every message
-          queued behind the last affordable turn passed the check, and all of them then ran.
+        - The budget is checked when the turn starts. Checked at arrival, every message queued
+          behind the last affordable turn passed the check, and all of them then ran.
         - History is read now, so it includes every turn that finished while this one waited, in
           order. Read at arrival, two turns in one channel each saw the other's question but not its
           answer, and saved their rows in whatever order they finished.
@@ -516,20 +564,15 @@ class AIChat(commands.Cog):
           arrival, every failed turn left an unanswered question that was replayed as context on
           every later turn — and was never trimmed, since trimming only ran after a success.
 
-        A local turn runs beside the queue rather than in it, so it and a Google turn in the same
-        channel at the same moment don't see each other's exchange. With one local slot (the
-        default), local turns are still in order among themselves.
+        Turns on different providers run beside each other, so a local turn and a Google turn in
+        the same channel at the same moment don't see each other's exchange. With one local slot
+        (the default), local turns are still in order among themselves.
 
         Every turn that gets this far writes one log line (1.9.0), answered or not: the model that
         answered, the ones that failed before it, the lookups, tokens and time (TurnUsage.summary).
         """
-        if local:
-            profile = local_profile(config)
-            chain = await self._local_chain(profile)
-        else:
-            profile = resolve(config)
-            self.queue.configure(profile)
-            chain = await self._chain(config, profile)
+        profile = lane.profile
+        chain = await self._chain(config, lane)
 
         # The current message is added in memory below, so read one fewer from the database. At
         # least the message itself is always sent, whatever max_history says.
@@ -541,13 +584,11 @@ class AIChat(commands.Cog):
         history.append(current)
 
         usage = TurnUsage()
-        if local:
+        if not lane.provider.google:
             usage.plan = "not asked (local)"
         started = time.monotonic()
-        ask = self._ask_local if local else self._ask
-        route = "local" if local else profile.key
         try:
-            reply, attachment_path = await ask(config, profile, chain, turn, history, usage)
+            reply, attachment_path = await self._ask(config, lane, chain, turn, history, usage)
         except BaseException as e:
             # BaseException: the job timeout (the queue's, or the local line's) cancels the turn, and
             # that is the turn the log most needs to explain. Unloading the cog cancels it too.
@@ -556,18 +597,18 @@ class AIChat(commands.Cog):
             else:
                 why = f"failed ({type(e).__name__})"
             elapsed = time.monotonic() - started
-            log.warning(f"Turn for {turn.author_name} ({route}) {why} after {elapsed:.1f} s: {usage.summary()}")
+            log.warning(f"Turn for {turn.author_name} ({lane.name}) {why} after {elapsed:.1f} s: {usage.summary()}")
             raise
         finally:
-            # The waiting-list door estimates the cloud queue's wait, which local turns don't add to.
-            if usage.requests and not local:
-                self.stats.observe(time.monotonic() - started, usage.requests, usage.input_tokens)
+            # The waiting-list door estimates a Google queue's wait, which local turns don't add to.
+            if usage.requests and lane.provider.google:
+                self.stats(lane.name).observe(time.monotonic() - started, usage.requests, usage.input_tokens)
 
         # The "tangled up" line is an apology, not an answer; keeping it would only teach the model
         # to repeat it. The question goes too, so retrying doesn't send it twice.
         gave_up = reply == FALLBACK_REPLY
         log.info(
-            f"Turn for {turn.author_name} ({route}) {'gave up' if gave_up else 'done'} in "
+            f"Turn for {turn.author_name} ({lane.name}) {'gave up' if gave_up else 'done'} in "
             f"{time.monotonic() - started:.1f} s: {usage.summary()}"
         )
         if not gave_up:
@@ -578,138 +619,90 @@ class AIChat(commands.Cog):
     async def _ask(
         self,
         config: AIChatSettings,
-        profile: Profile,
+        lane: Lane,
         chain: list[str],
         turn: _Turn,
         history: list[types.Content],
         usage: TurnUsage,
     ) -> tuple[str, Path | None]:
-        return await run_chat(
-            api_key=config.api_key,
+        """
+        One lane's request loop. A Google lane gets Google's extras (web search, lookup planning,
+        daily-quota flags); an OpenAI-compatible one is paced only if its steps set a limit.
+        """
+        facts = await _always_facts()
+        common = dict(
             models=chain,
-            system_prompt=_build_system_prompt(config.personality, speaker=turn.author_name, facts=config.facts),
+            system_prompt=_build_system_prompt(config.personality, speaker=turn.author_name, facts=facts),
             history=history,
             discord_id=turn.author_id,
             allow_stats=config.allow_stats_lookup,
             allow_artwork=config.allow_artwork,
             allow_events=config.allow_special_events,
-            allow_web_search=config.allow_web_search,
-            limiters=self.queue.limiters,
             on_request=self.budget.record,
-            # Read once per turn from the budget's cache, which check() has just refreshed from the
-            # database — so this survives a restart and costs no extra query.
-            exhausted_models=self.budget.exhausted_models,
-            on_daily_exhausted=self.budget.mark_exhausted,
-            on_daily_recovered=self.budget.mark_recovered,
-            profile=profile,
+            profile=lane.profile,
             estimator=self.estimator,
             on_usage=self.budget.record_tokens,
             usage=usage,
-            decider=self.decider if config.decide_lookups else None,
-            bot_commands=await _command_rows(self.bot),
+            bot_commands=await _command_rows(self.bot) if config.allow_commands_lookup else None,
         )
-
-    async def _ask_local(
-        self,
-        config: AIChatSettings,
-        profile: Profile,
-        chain: list[str],
-        turn: _Turn,
-        history: list[types.Content],
-        usage: TurnUsage,
-    ) -> tuple[str, Path | None]:
-        """
-        _ask for the local model: the same tool loop and caps, without Google's extras (web search,
-        lookup planning, daily-quota flags), and paced only if the settings ask for it.
-        """
+        if lane.provider.google:
+            return await run_chat(
+                api_key=lane.provider.api_key,
+                allow_web_search=config.allow_web_search,
+                limiters=self.queue(lane.name).limiters,
+                # Read once per turn from the budget's cache, which check() has just refreshed from
+                # the database — so this survives a restart and costs no extra query.
+                exhausted_models=self.budget.exhausted_models,
+                on_daily_exhausted=self.budget.mark_exhausted,
+                on_daily_recovered=self.budget.mark_recovered,
+                decider=self.decider if config.decide_lookups else None,
+                **common,
+            )
         limiters = None
-        if config.local_requests_per_minute:
-            self.local_limiters.set_rate(config.local_requests_per_minute)
-            limiters = self.local_limiters
-        client = LocalClient(
-            base_url=config.local_base_url,
-            api_key=config.local_api_key,
-            timeout=profile.request_timeout,
-            context_tokens=config.local_context_tokens,
-        )
-        return await run_chat(
-            api_key="",
-            client=client,
-            models=chain,
-            system_prompt=_build_system_prompt(config.personality, speaker=turn.author_name, facts=config.facts),
-            history=history,
-            discord_id=turn.author_id,
-            allow_stats=config.allow_stats_lookup,
-            allow_artwork=config.allow_artwork,
-            allow_events=config.allow_special_events,
-            limiters=limiters,
-            on_request=self.budget.record,
-            profile=profile,
-            estimator=self.estimator,
-            on_usage=self.budget.record_tokens,
-            usage=usage,
-            bot_commands=await _command_rows(self.bot),
-        )
+        if lane.paced:
+            limiters = self.local_limiters(lane.name)
+            limiters.set_rate(lane.profile.requests_per_minute, lane.profile.tokens_per_minute, lane.profile.rates)
+        return await run_chat(api_key="", client=self._client(lane), limiters=limiters, **common)
 
-    async def _ask_cloud(self, config: AIChatSettings, turn: _Turn) -> tuple[str, Path | None]:
-        # Before submitting, so the job timeout for this turn is already the profile's: the queue
-        # reads it when the job starts.
-        self.queue.configure(resolve(config))
-        return await self.queue.submit(lambda: self._run_turn(config, turn))
+    async def _run_lane(self, config: AIChatSettings, lane: Lane, turn: _Turn) -> tuple[str, Path | None]:
+        """The turn, queued in the lane's provider's queue (Google) or line (anything else)."""
+        if lane.provider.google:
+            queue = self.queue(lane.name)
+            # Before submitting, so the job timeout for this turn is already the lane's: the queue
+            # reads it when the job starts.
+            queue.configure(lane.profile)
+            return await queue.submit(lambda: self._run_turn(config, lane, turn))
+        line = self.line(lane.provider)
+        return await line.run(lambda: self._run_turn(config, lane, turn), lane.profile.job_timeout)
 
-    async def _run_local(self, config: AIChatSettings, turn: _Turn) -> tuple[str, Path | None]:
-        profile = local_profile(config)
-        self.local_line.configure(config.local_max_concurrent)
-        return await self.local_line.run(lambda: self._run_turn(config, turn, local=True), profile.job_timeout)
-
-    def _route(self, config: AIChatSettings) -> str:
+    async def _answer(self, config: AIChatSettings, route: ChatRoute, turn: _Turn) -> tuple[str, Path | None]:
         """
-        Where a turn that could go either way goes first: LOCAL or "cloud".
+        The reply to an admitted turn, from the first lane that can give one.
 
-        Only to a local model with a free slot: one already busy would make the turn wait, while
-        Google may answer at once. Then always in First mode, and in Fallback mode when Google's
-        waiting list is too long to join (the turn the door in _admit let through for it).
+        The lanes go in the route's pattern (routing.order_lanes), then the then-preset's. A lane
+        that fails (an error, a budget or daily limit reached, a full line) passes the turn to the
+        next. When all fail, the first Google lane's error is the one reported, since that says why
+        Google couldn't answer (a refused key, a spent budget); with no Google lane, the first one's.
         """
-        self.local_line.configure(config.local_max_concurrent)
-        if not self.local_line.has_room:
-            return "cloud"
-        if config.local_mode == AIChatSettings.LocalMode.FIRST or self._cloud_too_busy(config):
-            return LOCAL
-        return "cloud"
-
-    async def _answer(self, config: AIChatSettings, turn: _Turn) -> tuple[str, Path | None]:
-        """
-        The reply to an admitted turn, from Google, the local model, or one after the other.
-
-        Without a local model, Google; without an API key, the local model. With both, the turn
-        goes where _route says, and if that fails, to the other. A local model gets the turns
-        Google fails whichever its mode: a budget or daily limit reached, an error, a full queue.
-        When both fail, Google's error is the one reported, since that says why Google couldn't
-        answer.
-        """
-        if not config.local_ready:
-            return await self._ask_cloud(config, turn)
-        if not config.api_key:
-            return await self._run_local(config, turn)
-        if self._route(config) == LOCAL:
+        lanes = order_lanes(route, lambda lane: self._wait(config, lane), lambda lane: self._full(config, lane))
+        lanes += route.then
+        errors: list[tuple[Lane, Exception]] = []
+        for index, lane in enumerate(lanes):
             try:
-                return await self._run_local(config, turn)
+                return await self._run_lane(config, lane, turn)
             except Exception as e:
-                log.warning(f"The local model couldn't answer, asking Google instead: {_brief(e)}")
-                return await self._ask_cloud(config, turn)
-        try:
-            return await self._ask_cloud(config, turn)
-        except Exception as cloud_error:
-            log.warning(f"Google couldn't answer, asking the local model instead: {_brief(cloud_error)}")
-            try:
-                return await self._run_local(config, turn)
-            except Exception as e:
-                log.warning(f"The local model couldn't answer either: {_brief(e)}")
-                raise cloud_error from None
+                errors.append((lane, e))
+                if index + 1 < len(lanes):
+                    log.warning(f"{lane.name} couldn't answer, asking {lanes[index + 1].name} instead: {_brief(e)}")
+                elif len(lanes) > 1:
+                    log.warning(f"{lane.name} couldn't answer either: {_brief(e)}")
+        reported = next((e for lane, e in errors if lane.provider.google), errors[0][1])
+        raise reported
 
     async def _converse(
         self,
         config: AIChatSettings,
+        route: ChatRoute,
         turn: _Turn,
         send: Callable[..., Awaitable],
         typing: Callable[[], contextlib.AbstractAsyncContextManager],
@@ -717,7 +710,7 @@ class AIChat(commands.Cog):
         """Answer an admitted turn, wait for it, and send whatever came of it."""
         try:
             async with typing():
-                reply, attachment_path = await self._answer(config, turn)
+                reply, attachment_path = await self._answer(config, route, turn)
         except BudgetExhaustedError:
             await _send_reply(send, BUDGET_SPENT_REPLY)
             return
@@ -726,7 +719,7 @@ class AIChat(commands.Cog):
             return
         except Exception as e:
             log.error(f"Chat request failed: {e!r}")
-            await _send_reply(send, _friendly_error(e))
+            await _send_reply(send, _friendly_error(e, route.fail_message))
             return
         await _send_reply(send, reply, attachment_path)
 
@@ -752,16 +745,17 @@ class AIChat(commands.Cog):
         if not text:
             return
 
-        config = await self._get_settings()
-        if not config:
+        got = await self._get_settings()
+        if not got:
             return
+        config, route = got
         # The channel whitelist only restricts server channels; DMs are always allowed (the user
         # explicitly chose to message the bot directly). Checked before the cooldown: a message the
         # bot ignores must neither get a reaction nor use up the person's cooldown.
         if not is_dm and config.allowed_channels and message.channel.id not in config.allowed_channels:
             return
 
-        if self._admit(config, message.author.id) is not None:
+        if self._admit(config, route, message.author.id) is not None:
             try:
                 await message.add_reaction(COOLDOWN_REACTION)
             except discord.HTTPException:
@@ -772,7 +766,7 @@ class AIChat(commands.Cog):
 
         turn = _Turn(message.channel.id, message.author.id, message.author.display_name, text)
         try:
-            await self._converse(config, turn, message.channel.send, message.channel.typing)
+            await self._converse(config, route, turn, message.channel.send, message.channel.typing)
         finally:
             self._release(message.author.id)
 
@@ -796,10 +790,11 @@ class AIChat(commands.Cog):
         async def refuse(text: str):
             await interaction.response.send_message(text, ephemeral=True)
 
-        config = await self._get_settings()
-        if not config:
+        got = await self._get_settings()
+        if not got:
             await refuse("Chat isn't set up on this server yet.")
             return
+        config, route = got
 
         # guild_id, not guild: when the bot isn't in the server where the command was used,
         # `guild` is None there too, and that must not count as a DM that skips the whitelist.
@@ -825,7 +820,7 @@ class AIChat(commands.Cog):
             await refuse("Say something and I'll answer!")
             return
 
-        refusal = self._admit(config, interaction.user.id)
+        refusal = self._admit(config, route, interaction.user.id)
         if refusal is not None:
             await refuse(refusal)
             return
@@ -833,7 +828,7 @@ class AIChat(commands.Cog):
         turn = _Turn(interaction.channel_id, interaction.user.id, interaction.user.display_name, text)
         try:
             await interaction.response.defer(thinking=True)
-            await self._converse(config, turn, interaction.followup.send, contextlib.nullcontext)
+            await self._converse(config, route, turn, interaction.followup.send, contextlib.nullcontext)
         finally:
             self._release(interaction.user.id)
 

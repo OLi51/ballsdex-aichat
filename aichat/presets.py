@@ -193,7 +193,8 @@ def from_1x(values: dict, headroom: int = HEADROOM_PERCENT) -> Setup:
         else:
             rpm = unpaced(max(values.get("requests_per_minute") or 0, 1), headroom)
             chain: list[str] = []
-            for model in [values.get("model") or ""] + (values.get("fallback_models") or "").replace(",", ";").split(";"):
+            fallbacks = (values.get("fallback_models") or "").replace(",", ";").split(";")
+            for model in [values.get("model") or ""] + fallbacks:
                 model = model.strip()
                 if model and model not in chain:
                     chain.append(model)
@@ -223,6 +224,57 @@ def from_1x(values: dict, headroom: int = HEADROOM_PERCENT) -> Setup:
     facts_text = (values.get("facts") or "").strip()
     facts = [dict(title="Facts", text=facts_text, mode="always", position=0)] if facts_text else []
     return Setup(providers=providers, preset=preset, pattern=PRIORITY, steps=steps, facts=facts)
+
+
+def write_setup(setup: Setup, *, Provider, Route, Step, Fact):
+    """
+    Write a Setup: the four routes (made if missing, media ones off with their guards), its providers,
+    and the chat route's steps and the facts unless there are some already. The model classes are
+    passed in, so migration 0019 can give its own historical ones.
+    """
+    routes = {}
+    for capability in CAPABILITIES:
+        guards = MEDIA_GUARDS.get(capability, {})
+        routes[capability], _ = Route.objects.get_or_create(capability=capability, defaults=guards)
+
+    providers = {}
+    for spec in setup.providers:
+        providers[spec.name], _ = Provider.objects.get_or_create(
+            name=spec.name,
+            defaults=dict(
+                kind=spec.kind,
+                base_url=spec.base_url,
+                api_key=spec.api_key,
+                timeout_seconds=spec.timeout_seconds,
+                max_concurrent=spec.max_concurrent,
+                context_tokens=spec.context_tokens,
+                warm_up=spec.warm_up,
+                keep_alive=spec.keep_alive,
+                keep_alive_minutes=spec.keep_alive_minutes,
+            ),
+        )
+
+    chat = routes[CHAT]
+    if not chat.steps.exists():
+        chat.preset = setup.preset
+        chat.pattern = setup.pattern
+        chat.save(update_fields=("preset", "pattern"))
+        Step.objects.bulk_create(
+            Step(
+                route=chat,
+                position=position,
+                provider=providers[spec.provider],
+                model=spec.model,
+                requests_per_minute=spec.requests_per_minute,
+                tokens_per_minute=spec.tokens_per_minute,
+                requests_per_day=spec.requests_per_day,
+                settings=spec.settings,
+            )
+            for position, spec in enumerate(setup.steps)
+        )
+
+    if not Fact.objects.exists():
+        Fact.objects.bulk_create(Fact(**fact) for fact in setup.facts)
 
 
 # The 1.x fields from_1x reads.

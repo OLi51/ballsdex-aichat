@@ -38,12 +38,12 @@ from aichat.ext.local import (
     LocalLine,
     chat_url,
     from_reply,
-    local_profile,
     strip_thinking,
     to_messages,
 )
 from aichat.ext.quota import quota_day
-from aichat.models import AIChatSettings, DailyUsage
+from aichat.models import DailyUsage, Provider
+from fakes import lane_profile_of
 
 ALICE = FakeUser(1, "alice")
 BOB = FakeUser(2, "bob")
@@ -89,37 +89,36 @@ def test_the_endpoint_comes_from_the_base_url():
     assert chat_url("https://openrouter.ai/api/v1") == "https://openrouter.ai/api/v1/chat/completions"
 
 
-def test_a_local_mode_needs_an_address_and_a_model():
-    config = AIChatSettings(local_mode=AIChatSettings.LocalMode.FIRST)
+def test_a_provider_other_than_google_needs_an_address():
+    provider = Provider(name="ollama", kind=Provider.Kind.OPENAI)
     with pytest.raises(ValidationError) as caught:
-        config.clean()
-    assert set(caught.value.message_dict) == {"local_base_url", "local_model"}
-    assert not config.local_ready
+        provider.clean()
+    assert set(caught.value.message_dict) == {"base_url"}
+    Provider(name="google", kind=Provider.Kind.GOOGLE).clean()
 
-    config.local_base_url, config.local_model = "http://ollama:11434", MODEL
-    config.clean()
-    assert config.local_ready
     # A Docker Compose service name is a valid address, and Django's URLValidator would refuse it.
-    config.full_clean(exclude=["api_key", "personality"])
-
-    config.local_base_url = "ollama:11434"
+    provider.base_url = "http://ollama:11434"
+    provider.full_clean(validate_unique=False)
+    provider.base_url = "ollama:11434"
     with pytest.raises(ValidationError):
-        config.full_clean(exclude=["api_key", "personality"])
+        provider.full_clean(validate_unique=False)
 
 
 def test_the_profile_follows_the_context_size():
-    small = local_profile(AIChatSettings(local_model=MODEL, local_context_tokens=8192, local_timeout_seconds=120))
+    small = lane_profile_of(api_key="", local_mode="first", local_base_url="http://ollama:11434", local_model=MODEL,
+                            local_context_tokens=8192, local_timeout_seconds=120)
     assert small.models == (RECORDED,)
     assert small.request_token_cap == 6144  # a quarter kept for the reply
     assert small.history_tokens == 1536
     assert (small.tool_rounds, small.rows_default, small.rows_max) == (3, 10, 30)
-    assert small.daily_stop is None and small.tokens_per_minute is None
+    assert small.stop_for(RECORDED) is None and small.tokens_per_minute is None
     assert small.request_timeout == 120 and small.job_timeout == 390
 
-    big = local_profile(AIChatSettings(local_model=MODEL, local_context_tokens=32768, local_daily_limit=45))
+    big = lane_profile_of(api_key="", local_mode="first", local_base_url="http://ollama:11434", local_model=MODEL,
+                          local_context_tokens=32768, local_daily_limit=45)
     assert big.request_token_cap == 24576
     assert (big.tool_rounds, big.rows_default, big.rows_max) == (5, 25, 100)
-    assert big.daily_stop == 45
+    assert big.stop_for(RECORDED) == 45
 
 
 # ---------------- the format ----------------
@@ -253,7 +252,7 @@ async def test_a_hosted_gateway_gets_its_key_and_its_pace(local):
     await say(cog, ALICE, "hello")
     headers = {k.lower(): v for k, v in server.requests[0][1].items()}
     assert headers["authorization"] == "Bearer gateway-key"
-    assert cog.local_limiters.get(RECORDED).min_interval == 3.0
+    assert cog.local_limiters("local").get(RECORDED).min_interval == 3.0
     cog.cog_unload()
 
 
@@ -397,10 +396,10 @@ async def test_the_door_sends_the_overflow_to_the_local_model(local):
         return FakeResponse(text="from google")
 
     install_gemini(slow)
-    cog.stats.seconds = 100  # turns are taking 100 s each
+    cog.stats("google").seconds = 100  # turns are taking 100 s each
     alice, bob = FakeChannel(), FakeChannel()
     first = asyncio.create_task(say(cog, ALICE, "hi", alice))
-    await _wait_until(lambda: cog.queue.turns_ahead == 1)
+    await _wait_until(lambda: cog.queue("google").turns_ahead == 1)
 
     message = await say(cog, BOB, "me too", bob)
     assert message.reactions == [] and bob.texts == ["from home"]
@@ -424,7 +423,7 @@ async def test_only_a_local_model_turns_people_away_when_its_line_is_full(local)
     tasks = [asyncio.create_task(say(cog, user, "hi", channel)) for user, channel in ((ALICE, alice), (BOB, bob))]
     await _wait_until(lambda: len(server.requests) == 1)
     tasks.append(asyncio.create_task(say(cog, FakeUser(4, "dave"), "hi", FakeChannel())))
-    await _wait_until(lambda: cog.local_line._waiting == 2)
+    await _wait_until(lambda: cog._lines["local"]._waiting == 2)
 
     message = await say(cog, CAROL, "me too", carol)
     assert message.reactions == [COOLDOWN_REACTION]

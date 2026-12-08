@@ -16,17 +16,11 @@ The two built-in profiles differ in what runs out first:
   seconds: the Gemma service sometimes hangs, and a hung request should cost one model, not the
   turn.
 
-A local model (local.py) gets a profile made from its own settings rather than one of these.
-
-Custom keeps the 1.5.1 behaviour: the admin's own model chain and request rate, no token metering.
-It is for paid keys and setups the built-in profiles don't cover.
+2.0.0: a turn's profile is made from the steps that run it (routing.lane_profile). These two are
+what 1.x's built-in profiles were, kept for reference and for the tests that check a lane against them.
 """
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from ..models import AIChatSettings
+from dataclasses import dataclass, field
 
 GEMINI = "gemini"
 GEMMA = "gemma"
@@ -55,6 +49,13 @@ class Profile:
     # Seconds one API request may take, and one whole turn (waiting for the limiters included).
     request_timeout: float = 60.0
     job_timeout: float = 180.0
+    # 2.0.0: each model's own pace (requests, tokens a minute) and daily stop, where its step sets them.
+    # A model not named here gets requests_per_minute, tokens_per_minute and daily_stop above.
+    rates: dict[str, tuple[int, int | None]] = field(default_factory=dict, compare=False)
+    daily_stops: dict[str, int | None] = field(default_factory=dict, compare=False)
+
+    def stop_for(self, model: str) -> int | None:
+        return self.daily_stops.get(model, self.daily_stop)
 
     @property
     def max_request_tokens(self) -> int | None:
@@ -101,15 +102,3 @@ GEMMA_PROFILE = Profile(
 )
 
 BUILT_IN = {GEMINI: GEMINI_PROFILE, GEMMA: GEMMA_PROFILE}
-
-
-def resolve(config: "AIChatSettings") -> Profile:
-    """The profile a turn runs under, from the settings row."""
-    built_in = BUILT_IN.get(config.profile)
-    if built_in is not None:
-        return built_in
-    return Profile(
-        key=CUSTOM,
-        models=tuple(config.model_chain),
-        requests_per_minute=max(config.requests_per_minute, 1),
-    )
