@@ -31,6 +31,9 @@ through function calling, so it answers from your bot's real data instead of mak
 - **Currency-aware** — if you've configured a currency, it can tell the speaker their balance in
   your currency's own name. If you haven't (most instances), the tool isn't offered at all — no
   setup, no stray mentions of a currency your game doesn't have.
+- **Lookup planning (optional, off by default)** — Google's Gemini Decision 1, which has its own free
+  quota, can pick the lookup a message needs before the chat model runs, so a balance or collection
+  question takes one chat request instead of two. See [Lookup planning](#lookup-planning-off-by-default).
 - **Optional web search** — off by default; when on, uses Gemini's built-in Google Search grounding to
   answer with current information.
 - **Two built-in profiles** — *Gemini* (Flash-Lite: the best replies, about 950 requests a day) and
@@ -56,7 +59,7 @@ Add this to your instance's `config/extra.toml`:
 
 ```toml
 [[ballsdex.packages]]
-location = "git+https://github.com/OLi51/ballsdex-aichat.git@1.6.1"
+location = "git+https://github.com/OLi51/ballsdex-aichat.git@1.7.0"
 path = "aichat"
 enabled = true
 ```
@@ -81,6 +84,11 @@ docker compose down && docker compose up -d
 If you forget to bump the version in `extra.toml`, nothing changes — the pinned tag is what gets
 installed. Check the [releases page](https://github.com/OLi51/ballsdex-aichat/releases) for what's
 new; anything that needs a settings change or a migration is called out in the release notes.
+
+**1.7.0 adds lookup planning** (see [Lookup planning](#lookup-planning-off-by-default)). Its
+migration adds one setting, `decide_lookups`, which is **off**, so nothing changes until you turn it
+on. It also needs google-genai 3.2.0 or later (the Docker build installs it). Lookup planning hasn't
+been tried against Google's real Decisions API yet: run the live check below before you rely on it.
 
 **1.6.1** needs no settings change or migration. It makes the Gemma profile quicker and steadier:
 Gemma 4 is asked to think as little as it can before answering, each request gets 30 seconds
@@ -203,6 +211,45 @@ an event never existed. It's also why the toggle defaults to off: a non-hidden e
 but not announced yet would show up. If you stage events in advance, either keep them `hidden` until
 launch (they are *never* listed, toggle or not) or leave this off.
 
+### Lookup planning (off by default)
+
+With **`decide_lookups`** on, each turn first asks Google's **Gemini Decision 1** which lookup the
+message needs. Decision answers multiple-choice and yes/no questions with a confidence for each, and
+has its own free quota (200 requests and 50K input tokens a minute, 10,000 requests a day), separate
+from the chat models'. aichat acts on an answer only when Decision is at least 85% sure of it:
+
+- **Nothing to look up** (greetings, small talk, opinions): the chat model gets no lookup tools that
+  turn, which makes the request smaller and keeps the model from wandering into one.
+- **The speaker's balance, or the events list**: aichat runs the lookup first and adds the result to
+  the message, so the reply takes one chat request instead of two.
+- **The speaker's collection or copies**, when no collectible is named and the order, specials-only,
+  favourites-only and full-list questions are all settled: the same, with those settings.
+- **Anything else, or anything Decision isn't sure of**: function calling, exactly as with planning
+  off.
+
+The tools still go along with a looked-up result, so the model can call another one if the result
+doesn't answer the message. Under Gemma, a long result is cut to fit the request cap.
+
+Decision reads the newest ~1,200 tokens of the conversation. Its requests show in Daily usage as
+`gemini-decision-1` and **don't count against `daily_request_budget`**; aichat paces them to the
+free tier and stops asking at 9,500 a day. When Decision can't help, the turn goes ahead with
+function calling and nothing is lost but the saving:
+
+- it takes more than 5 seconds, or fails on Google's side: it's left alone for a minute;
+- its per-minute quota is full: it's skipped until there's room again, and the turn doesn't wait for
+  it more than a second;
+- its daily quota is spent: it's skipped until the quota resets;
+- it refuses the request (for instance a key that can't use Decision): planning is off until the bot
+  restarts, and the log says why.
+
+Every turn logs its plan as `Lookup plan: …`, with Decision's choice, its confidence and how long it
+took.
+
+**Not yet tried against Google.** Lookup planning was built against the Decisions API as Google
+documents it and as google-genai sends it, and tested against a stand-in server, but not against
+the real one. Before you turn it on, run `scripts/live_check.py decide` with your key (see
+[Development](#development)) and check the plans it prints look right.
+
 ### Quota protection
 
 The profile sets the per-model pacing and the daily stop (see [Profiles](#profiles)); the
@@ -323,7 +370,9 @@ Two scripts check the caps against reality:
   Gemma 4's tokenizer files, by the real count.
 - `scripts/live_check.py` sends a few requests per built-in model with your own key
   (`GEMINI_API_KEY=...`), and reports Google's token counts next to the estimate, whether the model
-  sends thinking text back, and whether it calls the tools properly.
+  sends thinking text back, and whether it calls the tools properly. It then asks Gemini Decision 1
+  to plan nine sample messages and prints each answer, its confidence and the plan aichat would
+  make; `scripts/live_check.py decide` runs only that part.
 
 ### Releasing
 

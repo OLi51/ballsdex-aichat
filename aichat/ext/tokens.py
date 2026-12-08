@@ -51,8 +51,15 @@ def _dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
+# A lookup run before the chat model (decide.py) travels as text that is mostly JSON, so it is
+# counted at the data rate: at the prose rate a big result would pass the request cap unnoticed.
+LOOKUP_NOTE_PREFIX = "[Looked up for this message"
+
+
 def part_tokens(part: types.Part) -> int:
     if part.text is not None:
+        if part.text.startswith(LOOKUP_NOTE_PREFIX):
+            return text_tokens(part.text, DATA_CHARS_PER_TOKEN)
         return text_tokens(part.text)
     if part.function_call is not None:
         return text_tokens(part.function_call.name) + data_tokens(part.function_call.args or {})

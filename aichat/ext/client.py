@@ -10,6 +10,7 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 
+from .decide import Decider, Plan, lookup_note, note_overhead
 from .gemini_queue import ModelLimiters, RequestTooLargeError
 from .profiles import Profile
 from .quota import is_daily_quota_error, retry_delay
@@ -169,6 +170,30 @@ def thinking_config(model: str) -> types.ThinkingConfig | None:
 
 def _is_thinking_refusal(exc: BaseException) -> bool:
     return getattr(exc, "code", None) == 400 and "think" in str(exc).lower()
+
+
+async def _prefetch(
+    plan: Plan, history: list[types.Content], ctx: ToolContext, meter: _Meter, models: list[str]
+) -> list[types.Content]:
+    """
+    `history` with the planned lookup run and its result added to the last message.
+
+    The result is cut to keep the first request under the profile's cap, as _fit_results does for
+    the model's own calls. The model isn't chosen yet, so the cut allows for the model whose
+    estimate runs highest.
+    """
+    result = await dispatch(plan.lookup, dict(plan.args), ctx)
+    cap = meter.profile.max_request_tokens
+    if cap:
+        factor = max([meter.factor(m) for m in models] or [1.0])
+        base, _ = meter.estimate(models[0] if models else "", history, True)
+        budget = int(cap / factor - FIT_MARGIN - base - note_overhead(plan.lookup, plan.args))
+        if data_tokens(result) > budget:
+            log.info(f"Cutting the planned {plan.lookup} result to about {max(budget, 0)} tokens to fit the request cap")
+            result = shrink_result(result, max(budget, 0))
+    last = history[-1]
+    note = types.Part.from_text(text=lookup_note(plan.lookup, plan.args, result))
+    return history[:-1] + [types.Content(role=last.role, parts=[*(last.parts or []), note])]
 
 
 def _without_tools(config: types.GenerateContentConfig) -> types.GenerateContentConfig:
@@ -340,6 +365,7 @@ async def run_chat(
     estimator: TokenEstimator | None = None,
     on_usage: Callable[[str, int, int], Awaitable[None]] | None = None,
     usage: TurnUsage | None = None,
+    decider: Decider | None = None,
 ) -> tuple[str, Path | None]:
     """
     Runs one full turn of conversation against Gemini and returns (reply text, optional image
@@ -366,6 +392,11 @@ async def run_chat(
       models first, without waiting for it (see RateLimiter.set_aside).
     - Gemma 4 is asked for minimal thinking (see THINKING_LEVELS). If a model refuses the level,
       the same model is asked again without it, and never sent it again.
+
+    Lookup planning (`decider`, 1.7.0): Gemini Decision 1 reads the conversation first. When it is
+    sure nothing needs looking up, the requests go without tool declarations; when it is sure of one
+    lookup and all its arguments, that lookup runs before the first request and its result goes in
+    with the message. Otherwise, or if Decision fails, function calling as usual (see decide.py).
 
     Token caps (`profile`): each request's input tokens are estimated before it is sent, paced
     through the model's token window, and refused if over the profile's request cap. Tool results
@@ -404,14 +435,21 @@ async def run_chat(
         on_usage=on_usage,
     )
 
+    plan = Plan()
+    if decider is not None and decls:
+        plan = await decider.plan(api_key=api_key, history=history, allowed=allowed, rows_max=profile.rows_max)
+        log.info(f"Lookup plan: {plan.reason}")
+    if plan.lookup is not None:
+        history = await _prefetch(plan, history, ctx, meter, models)
+
     base_tools: list[types.Tool] = []
-    if decls:
+    if decls and plan.tools:
         base_tools.append(types.Tool(function_declarations=decls))
 
     # Build the ordered list of (model, toolset) attempts. For a search-capable model with web
     # search enabled, try it WITH search first, then plain; every model always has a plain attempt.
     attempts: deque[tuple[str, list[types.Tool]]] = deque()
-    first_request = request_tokens(system_prompt, decls, history)
+    first_request = request_tokens(system_prompt, decls if base_tools else [], history)
     for model in limiters.order(models, exhausted_models, first_request) if limiters else models:
         if allow_web_search and model_supports_search(model):
             attempts.append((model, base_tools + [types.Tool(google_search=types.GoogleSearch())]))

@@ -29,6 +29,15 @@ class AIChatSettingsAdmin(admin.ModelAdmin):
             },
         ),
         (
+            "Lookup planning",
+            {
+                "fields": ("decide_lookups",),
+                "description": "Gemini Decision 1 picks the lookup before the chat model runs, from a quota of "
+                "its own. Its requests show in Daily usage as gemini-decision-1 and don't count against "
+                "daily_request_budget.",
+            },
+        ),
+        (
             "Custom profile",
             {
                 "fields": ("model", "fallback_models", "requests_per_minute"),

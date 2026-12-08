@@ -148,6 +148,11 @@ class UserCooldown:
                 del self._last[uid]
 
 
+# Models whose requests are recorded in Daily usage but don't count against daily_request_budget,
+# which is about the chat models: Gemini Decision 1 (decide.py) has a quota of its own.
+UNMETERED_MODELS = frozenset({"gemini-decision-1"})
+
+
 class DailyBudget:
     """
     Counts real API requests per Pacific day and refuses new turns once the budget is spent.
@@ -186,7 +191,7 @@ class DailyBudget:
         """Reconcile the cached total with the database, handling the day rollover."""
         day = quota_day()
         rows = [row async for row in DailyUsage.objects.filter(date=day).values("requests", "model", "exhausted")]
-        total = sum(r["requests"] for r in rows)
+        total = sum(r["requests"] for r in rows if r["model"] not in UNMETERED_MODELS)
         async with self._lock:
             self._day = day
             self._count = total
@@ -276,7 +281,8 @@ class DailyBudget:
                 self._day = day
                 self._count = 0
                 self._per_model = {}
-            self._count += 1
+            if model not in UNMETERED_MODELS:
+                self._count += 1
             self._per_model[model] = self._per_model.get(model, 0) + 1
         try:
             await sync_to_async(_increment)(day, model)

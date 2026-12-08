@@ -1,6 +1,10 @@
 """Fake Gemini transport and fake Discord objects, recording what the package does with them."""
 
 import asyncio
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 from google.genai import errors as genai_errors
@@ -106,6 +110,114 @@ def replies(text="ok"):
 
 def texts(contents):
     return [c.parts[0].text for c in contents]
+
+
+# ---------------- Gemini Decision 1 ----------------
+
+
+def choice(option, confidence=0.95, others=()):
+    """A choice answer as the Decisions API sends it."""
+    probabilities = {option: confidence, **{o: (1 - confidence) / max(len(others), 1) for o in others}}
+    return {"type": "choice", "choice": option, "confidence": confidence, "probabilities": probabilities}
+
+
+def noul(p):
+    return {"type": "noul", "noul": p, "confidence": max(p, 1 - p)}
+
+
+def decision(
+    lookup="chat",
+    confidence=0.95,
+    collection_order=("count", 0.95),
+    copies_order=("recent", 0.95),
+    named=0.03,
+    specials=0.03,
+    favorites=0.03,
+    everything=0.03,
+    input_tokens=321,
+):
+    """A whole Decisions response body: one answer per question aichat asks."""
+    return {
+        "answers": {
+            "lookup": choice(lookup, confidence, ("other",)),
+            "collection_order": choice(*collection_order),
+            "copies_order": choice(*copies_order),
+            "named": noul(named),
+            "specials": noul(specials),
+            "favorites": noul(favorites),
+            "everything": noul(everything),
+        },
+        "usage": {"total_input_tokens": input_tokens},
+    }
+
+
+class DecisionServer:
+    """
+    A local stand-in for the Decisions endpoint, reached through the real google-genai client.
+
+    `script(n, body)` returns the response body (status 200), a (status, body) pair, or ("hang",
+    seconds). Every request is kept as (path, headers, JSON body), so a test sees exactly what the
+    SDK sent.
+    """
+
+    def __init__(self, script):
+        self.script = script
+        self.requests = []
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
+                server.requests.append((self.path, dict(self.headers), body))
+                out = server.script(len(server.requests), body)
+                status = 200
+                if isinstance(out, tuple) and out[0] == "hang":
+                    time.sleep(out[1])
+                    out = {}
+                elif isinstance(out, tuple):
+                    status, out = out
+                data = json.dumps(out).encode()
+                try:
+                    self.send_response(status)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    @property
+    def bodies(self):
+        return [body for _, _, body in self.requests]
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def quota_error(per_day: bool):
+    quota = "PerDay" if per_day else "PerMinute"
+    return {
+        "error": {
+            "code": 429,
+            "message": "Quota exceeded",
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [{"quotaId": f"DecisionRequests{quota}PerProjectPerModel-FreeTier"}],
+                },
+                {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "20s"},
+            ],
+        }
+    }
 
 
 # ---------------- Discord ----------------

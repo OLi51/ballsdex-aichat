@@ -16,6 +16,7 @@ from ballsdex.core.utils.formatting import pagify
 from settings.models import settings
 
 from .client import FALLBACK_REPLY, TurnUsage, is_key_error, run_chat
+from .decide import Decider
 from .gemini_queue import GeminiQueue, QueueFullError, TurnStats
 from .profiles import Profile, resolve
 from .quota import BudgetExhaustedError, ChainExhaustedError, DailyBudget, UserCooldown
@@ -227,6 +228,7 @@ class AIChat(commands.Cog):
         # Quota protection, both configured live from the settings row on each use.
         self.cooldown = UserCooldown()
         self.budget = DailyBudget()
+        self.decider = Decider(self.budget)
         # Learned across turns: how far the token estimate is off per model, and what a turn costs
         # (for the waiting-list door).
         self.estimator = TokenEstimator()
@@ -416,6 +418,7 @@ class AIChat(commands.Cog):
             estimator=self.estimator,
             on_usage=self.budget.record_tokens,
             usage=usage,
+            decider=self.decider if config.decide_lookups else None,
         )
 
     async def _converse(

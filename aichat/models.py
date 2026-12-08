@@ -140,6 +140,13 @@ class AIChatSettings(models.Model):
         "currently active or not. Hidden events are never included. OFF by default: even a non-hidden "
         "event you haven't announced yet would be listed.",
     )
+    decide_lookups = models.BooleanField(
+        default=False,
+        help_text="Let Gemini Decision 1 read each message first and pick the lookup it needs: none, so the "
+        "reply goes without tool declarations, or one it can fully specify, which then runs before the chat "
+        "model is asked and saves a request. Anything less clear is left to the chat model, as when this is "
+        "off. Uses the same API key and Decision 1's own free quota (10,000 a day; aichat stops at 9,500).",
+    )
     allow_web_search = models.BooleanField(
         default=False,
         help_text="Let the AI search the web (via Gemini's built-in Google Search grounding) to answer with "

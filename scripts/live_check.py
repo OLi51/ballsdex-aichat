@@ -9,11 +9,15 @@ What it checks, per model:
 - whether it calls a tool when it should, with arguments aichat understands, and then answers
   from the tool result.
 
-It makes about 3 requests per model (12 in all), well inside every free-tier limit. Nothing is
-stored. Run from the repository root:
+Then it asks Gemini Decision 1 to plan a few sample messages, the way `decide_lookups` does,
+and prints each answer with its confidence next to the plan aichat would make from it.
+
+It makes about 3 requests per model (12 in all) and one Decision request per sample (9), well
+inside every free-tier limit. Nothing is stored. Run from the repository root:
 
     GEMINI_API_KEY=... uv run --group dev python scripts/live_check.py
     GEMINI_API_KEY=... uv run --group dev python scripts/live_check.py gemma-4-31b-it   # one model
+    GEMINI_API_KEY=... uv run --group dev python scripts/live_check.py decide           # Decision only
 """
 
 import asyncio
@@ -37,6 +41,13 @@ from google.genai import types  # noqa: E402
 
 from aichat.ext.client import thinking_config  # noqa: E402
 from aichat.ext.cog import _build_system_prompt  # noqa: E402
+from aichat.ext.decide import (  # noqa: E402
+    DECISION_MODEL,
+    conversation_text,
+    decision_client,
+    questions,
+    read_plan,
+)
 from aichat.ext.profiles import GEMINI_PROFILE, GEMMA_PROFILE  # noqa: E402
 from aichat.ext.quota import is_daily_quota_error  # noqa: E402
 from aichat.ext.tokens import request_tokens  # noqa: E402
@@ -53,6 +64,75 @@ FAKE_COLLECTION = {
     ],
     "collectible_name": "countryballs",
 }
+
+
+# Every lookup on, as on a server with stats, events and a currency enabled.
+ALL_LOOKUPS = {
+    "get_my_collection", "get_my_instances", "get_my_balance", "list_special_events",
+    "get_ball_info", "search_collectibles",
+}
+# (the conversation, oldest first, with the bot's lines starting "bot: "; the lookup expected).
+DECISION_SAMPLES = [
+    (["alice: hey! how are you today?"], "chat"),
+    (["alice: what's my rarest countryball?"], "collection"),
+    (["alice: show me my whole collection"], "collection"),
+    (["alice: what's my strongest special copy?"], "copies"),
+    (["alice: how many coins do I have?"], "balance"),
+    (["alice: are there any events going on right now?"], "events"),
+    (["alice: how many Frances do I have?"], "collection"),
+    (["alice: what's Germany's attack stat?"], "collectible"),
+    (["alice: what's my rarest countryball?", "bot: Your rarest is Chad: you have one.", "alice: and the strongest?"],
+     "collection"),
+]
+
+
+def _history(lines: list[str]) -> list[types.Content]:
+    return [
+        types.Content(role="model", parts=[types.Part.from_text(text=line.removeprefix("bot: "))])
+        if line.startswith("bot: ")
+        else types.UserContent(parts=[types.Part.from_text(text=line)])
+        for line in lines
+    ]
+
+
+async def check_decision(key: str):
+    print(f"\n=== {DECISION_MODEL} ===")
+    client = decision_client(key, timeout_seconds=30)
+    asked = questions(ALL_LOOKUPS)
+    as_expected = 0
+    for lines, expected in DECISION_SAMPLES:
+        print(f"  {lines[-1]!r}" + (f" (after {len(lines) - 1} earlier lines)" if len(lines) > 1 else ""))
+        started = time.monotonic()
+        try:
+            response = await client.aio.decisions.create(
+                model=DECISION_MODEL, input=conversation_text(_history(lines)), questions=asked
+            )
+        except Exception as e:
+            print(f"    FAILED ({type(e).__name__}, status {getattr(e, 'status_code', None)}): {e}")
+            if getattr(e, "status_code", None) in (400, 401, 403, 404):
+                return
+            continue
+        elapsed = time.monotonic() - started
+        answers = response.answers or {}
+        said = []
+        for name, answer in answers.items():
+            if getattr(answer, "choice", None) is not None:
+                said.append(f"{name}={answer.choice} ({answer.confidence:.2f})")
+            elif getattr(answer, "noul", None) is not None:
+                said.append(f"{name}={answer.noul:.2f}")
+        usage = getattr(getattr(response, "usage", None), "total_input_tokens", None)
+        print(f"    {elapsed:.2f}s, input tokens {usage}: {', '.join(said)}")
+        feedback = getattr(response, "prompt_feedback", None)
+        if getattr(feedback, "block_reason", None):
+            print(f"    BLOCKED: {feedback.block_reason}")
+            continue
+        plan = read_plan(answers, ALL_LOOKUPS, 100)
+        what = "no tools" if not plan.tools else f"runs {plan.lookup}({plan.args})" if plan.lookup else "function calling"
+        lookup = getattr(answers.get("lookup"), "choice", None)
+        mark = "as expected" if lookup == expected else f"DIFFERENT, expected {expected}"
+        as_expected += lookup == expected
+        print(f"    plan: {what} ({plan.reason}); lookup {mark}")
+    print(f"  {as_expected} of {len(DECISION_SAMPLES)} lookups as expected")
 
 
 def _thoughts(response) -> int:
@@ -123,10 +203,15 @@ async def main():
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         sys.exit("Set GEMINI_API_KEY to the key the bot uses.")
-    models = sys.argv[1:] or [*GEMINI_PROFILE.models, *GEMMA_PROFILE.models]
+    models = sys.argv[1:] or [*GEMINI_PROFILE.models, *GEMMA_PROFILE.models, DECISION_MODEL]
+    if "decide" in models:
+        models = [DECISION_MODEL if m == "decide" else m for m in models]
     client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=90_000))
     for model in models:
-        await check(client, model)
+        if model == DECISION_MODEL:
+            await check_decision(key)
+        else:
+            await check(client, model)
 
 
 if __name__ == "__main__":
