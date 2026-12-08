@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import logging
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -33,6 +34,18 @@ REQUEST_TIMEOUT_SECONDS = 60
 # How long a model is kept out of the rotation after a per-minute 429, whatever the 429 asks for:
 # at least long enough not to collect another one at once, never so long that a bad hint stalls it.
 PENALTY_BOUNDS = (5.0, 60.0)
+
+# How long a model that failed on Google's side (a 5xx, or no answer in time) is tried after the
+# others. Gemma's free tier has answered 503 for minutes at a time and hung for half a minute; a
+# minute keeps a down model from leading every turn without forgetting it for long.
+SET_ASIDE_SECONDS = 60.0
+
+# Gemma 4 thinks before every answer unless told not to, and on the free tier that is slow: a
+# 26-token answer has come with 242 tokens of thinking. "minimal" is the level the API accepts for
+# Gemma 4 (a thinking budget, or "low", is refused with a 400). Gemini models keep their default.
+THINKING_LEVELS = {"gemma-4": types.ThinkingLevel.MINIMAL}
+# Models that refused the thinking level anyway (a 400 about thinking): asked without it from then on.
+_THINKING_REFUSED: set[str] = set()
 
 # Tokens kept spare when cutting tool results to fit the request cap: the estimate is calibrated to
 # err high, but not by a fixed amount.
@@ -144,9 +157,23 @@ def model_supports_search(model: str) -> bool:
     return any(tag in m for tag in ("gemini-2", "gemini-1.5"))
 
 
+def thinking_config(model: str) -> types.ThinkingConfig | None:
+    """The thinking level to ask `model` for, or None for the model's own default."""
+    if model in _THINKING_REFUSED:
+        return None
+    for prefix, level in THINKING_LEVELS.items():
+        if model.lower().startswith(prefix):
+            return types.ThinkingConfig(thinking_level=level)
+    return None
+
+
+def _is_thinking_refusal(exc: BaseException) -> bool:
+    return getattr(exc, "code", None) == 400 and "think" in str(exc).lower()
+
+
 def _without_tools(config: types.GenerateContentConfig) -> types.GenerateContentConfig:
     """Same config with tools stripped, so the model has to answer instead of calling one."""
-    return types.GenerateContentConfig(system_instruction=config.system_instruction, tools=None)
+    return config.model_copy(update={"tools": None})
 
 
 def _without_thoughts(content: types.Content) -> types.Content:
@@ -335,6 +362,10 @@ async def run_chat(
       grounded call still fails, the same model is retried without search before moving on.
     - A per-minute 429 keeps that model out of the rotation for as long as the 429 asks (within
       PENALTY_BOUNDS), so the next turn goes to another model instead of collecting another 429.
+    - A 5xx or a timeout sets that model aside for SET_ASIDE_SECONDS: later turns try the other
+      models first, without waiting for it (see RateLimiter.set_aside).
+    - Gemma 4 is asked for minimal thinking (see THINKING_LEVELS). If a model refuses the level,
+      the same model is asked again without it, and never sent it again.
 
     Token caps (`profile`): each request's input tokens are estimated before it is sent, paced
     through the model's token window, and refused if over the profile's request cap. Tool results
@@ -379,7 +410,7 @@ async def run_chat(
 
     # Build the ordered list of (model, toolset) attempts. For a search-capable model with web
     # search enabled, try it WITH search first, then plain; every model always has a plain attempt.
-    attempts: list[tuple[str, list[types.Tool]]] = []
+    attempts: deque[tuple[str, list[types.Tool]]] = deque()
     first_request = request_tokens(system_prompt, decls, history)
     for model in limiters.order(models, exhausted_models, first_request) if limiters else models:
         if allow_web_search and model_supports_search(model):
@@ -387,8 +418,11 @@ async def run_chat(
         attempts.append((model, base_tools))
 
     failures: list[tuple[str, BaseException]] = []
-    for model, tools in attempts:
-        config = types.GenerateContentConfig(system_instruction=system_prompt, tools=tools or None)
+    while attempts:
+        model, tools = attempts.popleft()
+        config = types.GenerateContentConfig(
+            system_instruction=system_prompt, tools=tools or None, thinking_config=thinking_config(model)
+        )
         try:
             result = await _run_once(
                 client=client,
@@ -399,6 +433,11 @@ async def run_chat(
                 meter=meter,
             )
         except genai_errors.APIError as e:
+            if config.thinking_config is not None and _is_thinking_refusal(e):
+                _THINKING_REFUSED.add(model)
+                log.warning(f"{model} refused the thinking level; asking it again without one: {e}")
+                attempts.appendleft((model, tools))
+                continue
             failures.append((model, e))
             if is_key_error(e):
                 log.warning(f"Gemini refused the API key (model={model}); not trying other models: {e}")
@@ -412,6 +451,8 @@ async def run_chat(
             elif getattr(e, "code", None) == 429 and limiters is not None:
                 low, high = PENALTY_BOUNDS
                 limiters.get(model).penalize(min(max(retry_delay(e), low), high))
+            elif (getattr(e, "code", None) or 0) >= 500 and limiters is not None:
+                limiters.get(model).set_aside(SET_ASIDE_SECONDS)
             log.warning(f"Gemini attempt failed (model={model}), trying next: {e}")
             continue
         except RequestTooLargeError as e:
@@ -422,6 +463,8 @@ async def run_chat(
             continue
         except NETWORK_ERRORS as e:
             failures.append((model, e))
+            if limiters is not None:
+                limiters.get(model).set_aside(SET_ASIDE_SECONDS)
             log.warning(f"Gemini attempt could not complete (model={model}), trying next: {e!r}")
             continue
 

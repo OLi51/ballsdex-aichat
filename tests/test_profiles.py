@@ -9,6 +9,7 @@ from fakes import (
     FakeResponse,
     FakeUser,
     call,
+    api_error,
     err429,
     install_gemini,
     make_cog,
@@ -21,6 +22,7 @@ import aichat.ext.client as client_mod
 import aichat.ext.cog as cog_mod
 from aichat.ext.client import ChainFailedError, run_chat
 from aichat.ext.cog import BUDGET_SPENT_REPLY, COOLDOWN_REACTION, TOO_BUSY_REPLY, _fit_history
+from aichat.ext.gemini_queue import ModelLimiters
 from aichat.ext.profiles import GEMMA_PROFILE, Profile
 from aichat.ext.quota import quota_day
 from aichat.ext.tokens import contents_tokens, request_tokens
@@ -257,3 +259,89 @@ async def test_a_per_minute_429_benches_the_model_for_a_while():
     await say(cog, BOB, "hi")
     assert gemini.models[2:] == ["fallback"]
     cog.cog_unload()
+
+
+# ---------------- 1.6.1: set-aside after server errors, Gemma's minimal thinking ----------------
+
+
+async def test_a_server_error_sets_the_model_aside_without_making_anyone_wait():
+    cog = await make_cog()
+    gemini = install_gemini(lambda model, *a: api_error(503) if model == "primary" else FakeResponse(text="ok"))
+    await say(cog, ALICE, "hi")
+    assert gemini.models == ["primary", "fallback"]
+    primary = cog.queue.limiters.get("primary")
+    assert primary.is_aside and primary.wait_time() == 0
+    # The next turn starts on the fallback instead of waiting on a model that is having a bad minute.
+    await say(cog, BOB, "hi")
+    assert gemini.models[2:] == ["fallback"]
+    cog.cog_unload()
+
+
+async def test_a_timeout_sets_the_model_aside():
+    cog = await make_cog()
+    gemini = install_gemini(lambda model, *a: asyncio.TimeoutError() if model == "primary" else FakeResponse(text="ok"))
+    await say(cog, ALICE, "hi")
+    assert gemini.models == ["primary", "fallback"]
+    assert cog.queue.limiters.get("primary").is_aside
+    await say(cog, BOB, "hi")
+    assert gemini.models[2:] == ["fallback"]
+    cog.cog_unload()
+
+
+async def test_a_model_set_aside_is_still_tried_when_it_is_the_only_one_left():
+    cog = await make_cog(fallback_models="")
+    gemini = install_gemini(lambda model, contents, config, n: api_error(503) if n == 1 else FakeResponse(text="ok"))
+    await say(cog, ALICE, "hi")
+    message = await say(cog, BOB, "hi again")
+    assert gemini.models == ["primary", "primary"]
+    assert "ok" in message.channel.texts[-1]
+    cog.cog_unload()
+
+
+def test_the_set_aside_wears_off():
+    limiters = ModelLimiters(60_000)
+    limiters.get("a").set_aside(-1)
+    assert not limiters.get("a").is_aside
+    limiters.get("a").set_aside(60)
+    assert limiters.order(["a", "b"]) == ["b", "a"]
+
+
+async def test_gemma_requests_think_at_the_minimal_level_and_others_do_not():
+    two_rounds = dataclasses.replace(GEMMA_PROFILE, tool_rounds=2)
+    gemini = install_gemini(
+        lambda model, contents, config, n: FakeResponse(calls=[call("get_my_balance")])
+        if n == 1
+        else FakeResponse(text="done")
+    )
+    gemma = "gemma-4-31b-it"
+    await run_chat(api_key="k", models=[gemma], system_prompt="", history=_hi(), discord_id=1, profile=two_rounds)
+    configs = [config for _, _, config in gemini.requests]
+    assert len(configs) == 2 and configs[-1].tools is None
+    # Every request, the last one without tools included.
+    assert all(c.thinking_config.thinking_level == types.ThinkingLevel.MINIMAL for c in configs)
+
+    gemini = install_gemini(lambda *a: FakeResponse(text="hi"))
+    await run_chat(api_key="k", models=[FLASH_LITE[0]], system_prompt="", history=_hi(), discord_id=1)
+    assert gemini.requests[0][2].thinking_config is None
+
+
+async def test_a_model_that_refuses_the_thinking_level_is_asked_again_without_it(monkeypatch):
+    monkeypatch.setattr(client_mod, "_THINKING_REFUSED", set())
+    gemini = install_gemini(
+        lambda model, contents, config, n: api_error(400, "Thinking level is not supported for this model.")
+        if config.thinking_config is not None
+        else FakeResponse(text="ok")
+    )
+    gemma = "gemma-4-26b-a4b-it"
+    reply, _ = await run_chat(api_key="k", models=[gemma], system_prompt="", history=_hi(), discord_id=1)
+    assert reply == "ok"
+    assert gemini.models == [gemma, gemma]
+    assert gemini.requests[1][2].thinking_config is None
+    # Remembered: the next turn doesn't spend a request finding out again.
+    await run_chat(api_key="k", models=[gemma], system_prompt="", history=_hi(), discord_id=1)
+    assert len(gemini.requests) == 3 and gemini.requests[2][2].thinking_config is None
+
+
+def test_gemma_gives_each_request_thirty_seconds():
+    assert GEMMA_PROFILE.request_timeout == 30
+    assert GEMMA_PROFILE.job_timeout == 300

@@ -52,6 +52,7 @@ class RateLimiter:
         self._lock = asyncio.Lock()
         self._last_call = float("-inf")
         self._blocked_until = float("-inf")
+        self._aside_until = float("-inf")
         # [timestamp, tokens] per request still inside the window; lists, so settle() can fix one.
         self._window: deque[list[float]] = deque()
         self.set_rate(requests_per_minute, tokens_per_minute)
@@ -133,6 +134,22 @@ class RateLimiter:
         """
         self._blocked_until = max(self._blocked_until, time.monotonic() + seconds)
 
+    def set_aside(self, seconds: float):
+        """
+        Try other models first for a while: this one just failed on Google's side (a 5xx, or no
+        answer before the timeout).
+
+        Unlike penalize(), nothing waits for it. A model that is down tends to stay down for
+        minutes, so leading every turn with it costs each one a failure, or a whole timeout, before
+        the other model gets a go. But when every model is set aside, waiting would only delay the
+        same failures, so they are all still tried at once, in the usual order.
+        """
+        self._aside_until = max(self._aside_until, time.monotonic() + seconds)
+
+    @property
+    def is_aside(self) -> bool:
+        return time.monotonic() < self._aside_until
+
 
 class ModelLimiters:
     """
@@ -180,6 +197,8 @@ class ModelLimiters:
         `sorted` is stable, so equal buckets — the normal case on a quiet instance — leave the
         list exactly as the owner configured it.
 
+        A model recently set aside (see RateLimiter.set_aside) sorts behind the ones that weren't.
+
         `exhausted` names models that have already reported their *daily* quota spent; they sort
         behind everything else regardless of congestion. They are demoted rather than dropped,
         because that belief comes from a single API response and could be wrong (a reset we
@@ -193,7 +212,7 @@ class ModelLimiters:
             wait = self.get(model).wait_time(tokens)
             return wait if wait == math.inf else float(int(wait / self.ORDER_GRANULARITY))
 
-        return sorted(models, key=lambda m: (m in exhausted, soonest(m)))
+        return sorted(models, key=lambda m: (m in exhausted, self.get(m).is_aside, soonest(m)))
 
 
 class GeminiQueue:

@@ -56,7 +56,7 @@ Add this to your instance's `config/extra.toml`:
 
 ```toml
 [[ballsdex.packages]]
-location = "git+https://github.com/OLi51/ballsdex-aichat.git@1.6.0"
+location = "git+https://github.com/OLi51/ballsdex-aichat.git@1.6.1"
 path = "aichat"
 enabled = true
 ```
@@ -81,6 +81,11 @@ docker compose down && docker compose up -d
 If you forget to bump the version in `extra.toml`, nothing changes — the pinned tag is what gets
 installed. Check the [releases page](https://github.com/OLi51/ballsdex-aichat/releases) for what's
 new; anything that needs a settings change or a migration is called out in the release notes.
+
+**1.6.1** needs no settings change or migration. It makes the Gemma profile quicker and steadier:
+Gemma 4 is asked to think as little as it can before answering, each request gets 30 seconds
+instead of 90, and a model that errors on Google's side or doesn't answer in time is tried after
+the other one for a minute.
 
 **1.6.0 adds profiles** (see [Profiles](#profiles)). Its migration puts a settings row that was
 still on 1.5.1's defaults (the two Flash-Lite models at 12 a minute) on the built-in **Gemini**
@@ -129,12 +134,13 @@ first has run out for the day.
   so think of it as a few hundred conversations a day.
 - **Gemma**: `gemma-4-26b-a4b-it`, then `gemma-4-31b-it`. For busy bots: 14,400 requests per model
   per day, about **27,000 a day** between the two. Slower, and the free tier allows only 16K input
-  tokens a minute per model, and every lookup re-sends the whole conversation. So this profile
-  sends less: a shorter memory, shorter lists, at most 3 requests per reply, and it waits for the
-  token allowance to refill rather than failing. Measured on Gemma 4's own tokenizer, a plain chat
-  reply costs 1,600 to 2,500 input tokens and the heaviest (two big lookups, then the answer)
-  9,000 to 12,000, so each Gemma model manages at least one reply a minute at worst and five to
-  eight plain ones.
+  tokens a minute per model, and every lookup re-sends the whole conversation. So this profile sends
+  less: a shorter memory, shorter lists, at most 3 requests per reply, and it waits for the token
+  allowance to refill rather than failing. Gemma 4 thinks before every answer unless told not to, so
+  aichat asks it for the least thinking it allows. Measured on Gemma 4's own tokenizer, a plain chat
+  reply costs 1,600 to 2,500 input tokens and the heaviest (two big lookups, then the answer) 9,000
+  to 12,000, so each Gemma model manages at least one reply a minute at worst and five to eight
+  plain ones.
 - **Custom**: your own `model`, `fallback_models` and `requests_per_minute` (in the *Custom
   profile* section), with no token pacing, daily stop or history budget: how 1.5.1 worked. For a
   paid key, or models the built-in profiles don't cover.
@@ -151,7 +157,7 @@ Every cap, per profile. Google's own free-tier limits are in brackets.
 | Conversation memory sent | `max_history`, at most ~8K tokens | `max_history`, at most ~1.5K tokens | `max_history` |
 | Requests per reply | up to 5 | up to 3 | up to 5 |
 | List lengths (default / most) | 25 / 100 | 10 / 30 | 25 / 100 |
-| Time allowed per request / per reply | 60 s / 180 s | 90 s / 300 s | 60 s / 180 s |
+| Time allowed per request / per reply | 60 s / 180 s | 30 s / 300 s | 60 s / 180 s |
 | Web search | no (see below) | no | Gemini 2.x and 1.5 only |
 
 The waiting-list door (`max_wait_seconds`), the queue of 30, the per-person cooldown and
@@ -217,7 +223,9 @@ fallback is two independent 15/min buckets rather than one. The bot prefers your
 spills over to a fallback when the primary's bucket is actually busy — so a quiet instance always
 gets your best model, and a busy one gets an answer instead of a wait. A model that answers with a
 per-minute 429 anyway (something else is using the same key, say) is left alone for as long as the
-error asks, up to a minute, so the next turn goes to the other model.
+error asks, up to a minute, so the next turn goes to the other model. A model that fails on
+Google's side (a 5xx error, or no answer before the per-request time runs out) is tried after the
+other one for a minute. Nothing waits for it: if it's the only one left, it's still tried.
 
 **Token pacing** (Gemini and Gemma) counts the input tokens sent to each model in the last minute,
 and holds a request until it fits under the profile's pace. Each request is sized before it is sent,

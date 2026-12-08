@@ -11,8 +11,10 @@ The two built-in profiles differ in what runs out first:
   daily stop is the cap that matters; the token window only bites on the very largest turns.
 - Gemma 4: many requests a day (14,400 per model) but only 16K input tokens a minute per model,
   and every tool round re-sends the whole conversation. Here the token caps do all the work: a
-  per-request cap, a token budget for history, fewer rows per lookup, fewer tool rounds, and longer
-  timeouts so a turn can wait for the token window instead of failing.
+  per-request cap, a token budget for history, fewer rows per lookup, fewer tool rounds, and a longer
+  turn so it can wait for the token window instead of failing. Each request still gets only 30
+  seconds: the Gemma service sometimes hangs, and a hung request should cost one model, not the
+  turn.
 
 Custom keeps the 1.5.1 behaviour: the admin's own model chain and request rate, no token metering.
 It is for paid keys and setups the built-in profiles don't cover.
@@ -91,7 +93,7 @@ GEMMA_PROFILE = Profile(
     tool_rounds=3,
     rows_default=10,
     rows_max=30,
-    request_timeout=90.0,
+    request_timeout=30.0,
     job_timeout=300.0,
 )
 

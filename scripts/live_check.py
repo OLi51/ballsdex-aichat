@@ -4,7 +4,8 @@ Check the built-in profiles against the real API with your own key: a few reques
 What it checks, per model:
 - that the model answers at all on this key (and how long it takes);
 - Google's own input-token count next to aichat's estimate, so you can see how far off it is;
-- whether the model sends thinking text back (aichat strips it before re-sending);
+- whether the model sends thinking text back (aichat strips it before re-sending), with the
+  same thinking level aichat asks for (minimal on Gemma 4);
 - whether it calls a tool when it should, with arguments aichat understands, and then answers
   from the tool result.
 
@@ -34,6 +35,7 @@ django.setup()
 from google import genai  # noqa: E402
 from google.genai import types  # noqa: E402
 
+from aichat.ext.client import thinking_config  # noqa: E402
 from aichat.ext.cog import _build_system_prompt  # noqa: E402
 from aichat.ext.profiles import GEMINI_PROFILE, GEMMA_PROFILE  # noqa: E402
 from aichat.ext.quota import is_daily_quota_error  # noqa: E402
@@ -66,7 +68,10 @@ async def check(client: genai.Client, model: str):
     print(f"\n=== {model} ===")
     system = _build_system_prompt(DEFAULT_PERSONALITY, speaker="alice")
     decls, _ = build_tools(False, False, False, 10, 30)
-    config = types.GenerateContentConfig(system_instruction=system, tools=[types.Tool(function_declarations=decls)])
+    thinking = thinking_config(model)
+    config = types.GenerateContentConfig(
+        system_instruction=system, tools=[types.Tool(function_declarations=decls)], thinking_config=thinking
+    )
 
     async def ask(contents, cfg, label):
         estimate = request_tokens(system, decls if cfg.tools else [], contents)
@@ -106,7 +111,8 @@ async def check(client: genai.Client, model: str):
     results = types.Content(role="user", parts=[
         types.Part.from_function_response(name=c.name, response=FAKE_COLLECTION) for c in calls
     ])
-    final = await ask(question + [model_turn, results], types.GenerateContentConfig(system_instruction=system), "answer")
+    answer_config = types.GenerateContentConfig(system_instruction=system, thinking_config=thinking)
+    final = await ask(question + [model_turn, results], answer_config, "answer")
     if final is not None:
         text = (final.text or "").strip()
         print(f"    reply: {text[:200]!r}")
