@@ -23,7 +23,6 @@ daily limit for it; both are off for a server of your own.
 """
 
 import asyncio
-import ipaddress
 import json
 import logging
 import re
@@ -36,6 +35,7 @@ import aiohttp  # always there: discord.py depends on it
 from google.genai import errors as genai_errors
 from google.genai import types
 
+from ..addresses import is_own_server  # noqa: F401 (re-exported: the cog imports it from here)
 from .profiles import Profile
 from .quota import LOCAL_PREFIX, BudgetExhaustedError
 from .tokens import request_tokens
@@ -113,25 +113,6 @@ def chat_url(base_url: str) -> str:
     if not urlsplit(base).path:
         base += "/v1"
     return base + "/chat/completions"
-
-
-def is_own_server(base_url: str) -> bool:
-    """
-    True when the address is this machine or its network: localhost, Docker's host name, a private
-    IP, or a bare name such as a Compose service ("ollama"). Hosted gateways are none of these.
-    """
-    host = (urlsplit(base_url.strip()).hostname or "").lower()
-    if not host:
-        return False
-    if host in ("localhost", "host.docker.internal") or "." not in host:
-        return True
-    if host.endswith((".local", ".lan", ".internal", ".home.arpa")):
-        return True
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return address.is_private or address.is_loopback
 
 
 def local_profile(config: "AIChatSettings") -> Profile:

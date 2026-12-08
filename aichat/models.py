@@ -3,6 +3,8 @@ from django.core.validators import MinValueValidator, RegexValidator
 from django.db import models
 from django.utils.functional import cached_property
 
+from . import presets
+
 COLON_IDS_RE = RegexValidator(r"^(\d{17,21}(;\d{17,21})*)?$", message="The IDs must be semicolon-separated")
 
 # Not URLValidator: it refuses a bare host name such as a Docker Compose service ("http://ollama:11434").
@@ -248,6 +250,94 @@ class AIChatSettings(models.Model):
         "loads the model.",
     )
 
+    # 2.0.0: the chat itself (Conversation tab). Models and limits moved to Provider, Route and Step.
+    class ReplyLength(models.TextChoices):
+        SHORT = "short", "Short"
+        NORMAL = "normal", "Normal"
+        LONG = "long", "Long"
+
+    class DMs(models.TextChoices):
+        OFF = "off", "Off"
+        COMMAND = "command", "/chat only"
+        PLAIN = "plain", "/chat and plain messages"
+
+    class SmallContext(models.TextChoices):
+        AUTO = "auto", "Auto (on under 8K tokens of context)"
+        ON = "on", "On"
+        OFF = "off", "Off"
+
+    history_tokens = models.PositiveIntegerField(
+        default=0,
+        help_text="The most history sent with a turn, in estimated tokens. 0: worked out from what the answering "
+        "model takes (a quarter of its request, an eighth when Google meters its tokens a minute, at most 8,000).",
+    )
+    reply_length = models.CharField(
+        max_length=8,
+        choices=ReplyLength.choices,
+        default=ReplyLength.NORMAL,
+        help_text="Sets the reply's output cap only (short 300 tokens, normal 800, long 2,000), so no extra "
+        "instructions are sent.",
+    )
+    answer_mentions = models.BooleanField(default=True, help_text="Answer messages that mention the bot.")
+    answer_replies = models.BooleanField(
+        default=True,
+        help_text="Answer a reply to one of the bot's own messages, even without a ping.",
+    )
+    dm_mode = models.CharField(
+        max_length=8,
+        choices=DMs.choices,
+        default=DMs.PLAIN,
+        help_text="Direct messages. Plain messages need the DM-messages intent, which aichat turns on itself by "
+        "reconnecting once at load; the Overview tab says whether they arrive.",
+    )
+
+    # Lookups tab.
+    allow_commands_lookup = models.BooleanField(
+        default=True, help_text="Let the AI look up the bot's slash commands (only the ones members can use)."
+    )
+    decide_threshold = models.FloatField(
+        default=0.85,
+        help_text="How sure lookup planning must be before it runs a lookup on its own (0 to 1).",
+    )
+    small_context = models.CharField(
+        max_length=8,
+        choices=SmallContext.choices,
+        default=SmallContext.AUTO,
+        help_text="Smaller requests for small models: only the lookups a message may need are offered, with short "
+        "descriptions.",
+    )
+    tool_rounds = models.PositiveIntegerField(
+        default=0, help_text="Requests one turn may make. 0: 3 for a small model, 5 for a roomy one."
+    )
+    rows_default = models.PositiveIntegerField(
+        default=0, help_text="Rows a lookup returns when the model doesn't say. 0: 10 small, 25 roomy."
+    )
+    rows_max = models.PositiveIntegerField(
+        default=0, help_text="The most rows a lookup may return. 0: 30 small, 100 roomy."
+    )
+
+    # Limits tab.
+    backoff_minutes = models.CharField(
+        max_length=64,
+        default="1;2;5;15",
+        validators=(RegexValidator(r"^\d+(;\d+)*$", message="Whole minutes, separated by semicolons"),),
+        help_text="How long a step that keeps failing is set aside, in minutes, one more step each time it fails "
+        "again in a row.",
+    )
+    headroom_percent = models.PositiveIntegerField(
+        default=presets.HEADROOM_PERCENT,
+        validators=(MinValueValidator(10),),
+        help_text="Google steps are paced at this share of Google's per-minute limits.",
+    )
+    daily_stop_percent = models.PositiveIntegerField(
+        default=presets.DAILY_STOP_PERCENT,
+        validators=(MinValueValidator(10),),
+        help_text="A Google step stops for the day at this share of its requests a day.",
+    )
+
+    # Advanced tab: every built-in number and text that has been changed, by name (see ext/knobs.py).
+    overrides = models.JSONField(default=dict, blank=True)
+
     class Meta:
         db_table = "aichat_config"
         verbose_name_plural = "AI chat settings"
@@ -300,8 +390,10 @@ class DailyUsage(models.Model):
     someone does when the bot starts misbehaving from quota exhaustion.
     """
 
+    MODEL_LENGTH = 64
+
     date = models.DateField(help_text="US Pacific date, matching when Google's daily quotas reset")
-    model = models.CharField(max_length=64, help_text="Gemini model ID the requests were sent to")
+    model = models.CharField(max_length=MODEL_LENGTH, help_text="Gemini model ID the requests were sent to")
     requests = models.PositiveIntegerField(default=0)
     input_tokens = models.PositiveBigIntegerField(default=0, help_text="Input tokens the API reported")
     output_tokens = models.PositiveBigIntegerField(default=0, help_text="Output tokens the API reported")
@@ -351,3 +443,274 @@ class ChatMessage(models.Model):
 
     def __str__(self) -> str:
         return f"[{self.role}] {self.content[:50]}"
+
+
+class Provider(models.Model):
+    """An endpoint: Google AI Studio, an OpenAI-compatible server or gateway, ComfyUI, or Custom HTTP."""
+
+    class Kind(models.TextChoices):
+        GOOGLE = presets.GOOGLE, "Google AI Studio"
+        OPENAI = presets.OPENAI, "OpenAI-compatible (Ollama, LM Studio, llama.cpp, vLLM, gateways)"
+        COMFYUI = presets.COMFYUI, "ComfyUI"
+        CUSTOM_HTTP = presets.CUSTOM_HTTP, "Custom HTTP"
+
+    class KeepAlive(models.TextChoices):
+        SERVER = presets.KEEP_SERVER, "The server's default"
+        MINUTES = presets.KEEP_MINUTES, "Minutes after the last turn"
+        ALWAYS = presets.KEEP_ALWAYS, "Always"
+
+    class Method(models.TextChoices):
+        GET = "GET", "GET"
+        POST = "POST", "POST"
+
+    class Result(models.TextChoices):
+        BASE64 = "base64", "Base64 at the path"
+        URL = "url", "A URL at the path"
+        BODY = "body", "The whole response is the file"
+
+    # Daily usage counts a non-Google step as "<name>:<model>" in 64 characters.
+    NAME_LENGTH = 24
+
+    name = models.CharField(max_length=NAME_LENGTH, unique=True, help_text="A short name, such as google or ollama.")
+    kind = models.CharField(max_length=16, choices=Kind.choices, default=Kind.GOOGLE)
+    base_url = models.CharField(
+        max_length=300,
+        blank=True,
+        default="",
+        validators=(LOCAL_URL_RE,),
+        help_text="Not for Google. OpenAI-compatible: the /v1 address, such as http://host.docker.internal:11434/v1 "
+        "for Ollama beside the bot's Docker containers. ComfyUI: such as http://host.docker.internal:8188. Custom "
+        "HTTP: the URL, which may hold {prompt}.",
+    )
+    api_key = models.CharField(
+        max_length=300,
+        blank=True,
+        default="",
+        help_text="The key, or where to read it: env:NAME for an environment variable, file:/path for a file. "
+        "Optional for a server of your own.",
+    )
+    headers = models.JSONField(
+        default=dict, blank=True, help_text="Extra request headers, as JSON. Values may be env: or file: references."
+    )
+    timeout_seconds = models.PositiveIntegerField(
+        default=60, validators=(MinValueValidator(5),), help_text="How long one request may take."
+    )
+    max_concurrent = models.PositiveIntegerField(
+        default=1,
+        validators=(MinValueValidator(1),),
+        help_text="Turns it works on at once. One suits a single graphics card; raise it only if the server runs "
+        "requests in parallel (OLLAMA_NUM_PARALLEL, vLLM).",
+    )
+    context_tokens = models.PositiveIntegerField(
+        default=4096,
+        validators=(MinValueValidator(2048),),
+        help_text="OpenAI-compatible: the context the server runs the model with, in tokens (Check fills it in). "
+        "Ollama's own default is small: set OLLAMA_CONTEXT_LENGTH on the server to at least this.",
+    )
+    warm_up = models.BooleanField(
+        default=True, help_text="Load the model when the bot starts, on a server on this machine or network."
+    )
+    keep_alive = models.CharField(
+        max_length=8,
+        choices=KeepAlive.choices,
+        default=KeepAlive.MINUTES,
+        help_text="How long a server on this machine or network keeps the model loaded.",
+    )
+    keep_alive_minutes = models.PositiveIntegerField(default=30, validators=(MinValueValidator(1),))
+
+    # Custom HTTP only.
+    http_method = models.CharField(max_length=8, choices=Method.choices, default=Method.POST)
+    body_template = models.TextField(
+        blank=True, default="", help_text="Custom HTTP: the request body, with {prompt} and the step's own fields."
+    )
+    result_path = models.CharField(
+        max_length=200,
+        blank=True,
+        default="",
+        help_text="Custom HTTP: where the file is in the JSON answer, such as data.0.b64_json.",
+    )
+    result_kind = models.CharField(max_length=8, choices=Result.choices, default=Result.BASE64)
+
+    checked_at = models.DateTimeField(null=True, blank=True)
+    check_result = models.TextField(blank=True, default="")
+
+    class Meta:
+        db_table = "aichat_provider"
+        ordering = ("name",)
+
+    def __str__(self) -> str:
+        return f"{self.name} ({self.get_kind_display()})"
+
+    def clean(self):
+        super().clean()
+        if self.kind != self.Kind.GOOGLE and not self.base_url.strip():
+            raise ValidationError({"base_url": "Needed for every kind but Google."})
+
+
+class Route(models.Model):
+    """One per capability: the steps that answer it, in order, and what to do when they all fail."""
+
+    class Capability(models.TextChoices):
+        CHAT = presets.CHAT, "Chat"
+        IMAGE = presets.IMAGE, "Image"
+        SONG = presets.SONG, "Song"
+        SPEECH = presets.SPEECH, "Speech"
+
+    class Preset(models.TextChoices):
+        GEMINI = presets.GEMINI, "Gemini (free)"
+        GEMMA = presets.GEMMA, "Gemma (free)"
+        LOCAL_ONLY = presets.LOCAL_ONLY, "Local only"
+        CLOUD_FIRST = presets.CLOUD_FIRST, "Cloud first (Google, then local)"
+        CUSTOM = presets.CUSTOM, "Custom"
+
+    class Pattern(models.TextChoices):
+        PRIORITY = presets.PRIORITY, "Priority (in order; a step that's full or failing passes to the next)"
+        CRISSCROSS = presets.CRISSCROSS, "Crisscross (whichever has room soonest)"
+        ROUND_ROBIN = presets.ROUND_ROBIN, "Round-robin (each turn starts one step further along)"
+
+    class Who(models.TextChoices):
+        EVERYONE = "everyone", "Everyone"
+        MANAGE_MESSAGES = "manage_messages", "Members with Manage Messages"
+
+    capability = models.CharField(max_length=8, choices=Capability.choices, unique=True)
+    enabled = models.BooleanField(default=False, help_text="Chat follows the master switch instead.")
+    preset = models.CharField(max_length=16, choices=Preset.choices, default=Preset.CUSTOM)
+    pattern = models.CharField(max_length=16, choices=Pattern.choices, default=Pattern.PRIORITY)
+    then_preset = models.CharField(
+        max_length=16,
+        choices=Preset.choices,
+        blank=True,
+        default="",
+        help_text="Chat: when every step fails, try this preset's steps before giving up.",
+    )
+    fail_message = models.TextField(
+        blank=True, default="", help_text="What to say when every step fails. Empty: the built-in message."
+    )
+
+    # Media guards.
+    per_person_daily = models.PositiveIntegerField(default=0, help_text="Per person per day. 0: no limit.")
+    bot_daily = models.PositiveIntegerField(default=0, help_text="Whole bot per day. 0: no limit.")
+    cooldown_seconds = models.PositiveIntegerField(default=0, help_text="Cooldown per person, seconds.")
+    max_wait_seconds = models.PositiveIntegerField(
+        default=0, help_text="Longest wait in line before \"busy\", seconds. 0: no limit."
+    )
+    who = models.CharField(max_length=16, choices=Who.choices, default=Who.EVERYONE)
+    blocked_words = models.TextField(
+        blank=True, default="", help_text="One per line, on top of the built-in list. A prompt with one is refused."
+    )
+    free_gpu = models.BooleanField(
+        default=True,
+        help_text="Unload the chat model before a job when both run on one server of this machine.",
+    )
+    working_message = models.BooleanField(default=True, help_text="Say \"working on it\" while the file is made.")
+
+    class Meta:
+        db_table = "aichat_route"
+        ordering = ("pk",)
+
+    def __str__(self) -> str:
+        return self.get_capability_display()
+
+
+class Step(models.Model):
+    """A provider and a model in a route, with its own limits and generation settings."""
+
+    route = models.ForeignKey(Route, on_delete=models.CASCADE, related_name="steps")
+    position = models.PositiveIntegerField(default=0)
+    enabled = models.BooleanField(default=True)
+    provider = models.ForeignKey(Provider, on_delete=models.CASCADE, related_name="steps")
+    model = models.CharField(max_length=128, help_text="The model's name on that provider, exactly as it lists it.")
+    requests_per_minute = models.PositiveIntegerField(
+        default=0,
+        help_text="Google: Google's limit (aichat keeps the Limits tab's headroom below it). Others: the pace to "
+        "keep. 0: none.",
+    )
+    tokens_per_minute = models.PositiveIntegerField(default=0, help_text="Input tokens a minute, as above. 0: none.")
+    requests_per_day = models.PositiveIntegerField(
+        default=0,
+        help_text="Google: Google's limit (aichat stops at the Limits tab's daily stop). Others: where to stop. "
+        "0: none.",
+    )
+    settings = models.JSONField(default=dict, blank=True, help_text="Generation settings, by name.")
+
+    class Meta:
+        db_table = "aichat_step"
+        ordering = ("route", "position", "pk")
+
+    def __str__(self) -> str:
+        return f"{self.provider.name}: {self.model}"
+
+    def clean(self):
+        super().clean()
+        if self.route_id and self.provider_id:
+            allowed = presets.KIND_CAPABILITIES.get(self.provider.kind, ())
+            if self.route.capability not in allowed:
+                raise ValidationError(
+                    {"provider": f"A {self.provider.get_kind_display()} provider can't answer {self.route}."}
+                )
+        if self.provider_id and self.provider.kind != Provider.Kind.GOOGLE:
+            if len(self.usage_key) > DailyUsage.MODEL_LENGTH:
+                raise ValidationError({"model": "The provider's name and this model are too long together."})
+
+    @property
+    def usage_key(self) -> str:
+        """The name Daily usage counts this step under: a Google model as itself, others as provider:model."""
+        if self.provider.kind == Provider.Kind.GOOGLE:
+            return self.model
+        return f"{self.provider.name}:{self.model}"
+
+
+class Fact(models.Model):
+    """Something about this bot or server the AI should know, sent always or looked up when asked."""
+
+    class Mode(models.TextChoices):
+        ALWAYS = "always", "Always (sent with every message)"
+        ASKED = "asked", "When asked (a lookup)"
+        OFF = "off", "Off"
+
+    title = models.CharField(max_length=100)
+    text = models.TextField(max_length=FACTS_MAX_LENGTH)
+    mode = models.CharField(max_length=8, choices=Mode.choices, default=Mode.ALWAYS)
+    position = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        db_table = "aichat_fact"
+        ordering = ("position", "pk")
+
+    def __str__(self) -> str:
+        return self.title
+
+
+class Turn(models.Model):
+    """
+    What one turn did, without what anyone said: the Overview's last turns, kept for a number of days.
+    """
+
+    class Outcome(models.TextChoices):
+        DONE = "done", "Answered"
+        GAVE_UP = "gave_up", "Gave up"
+        FAILED = "failed", "Failed"
+
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    capability = models.CharField(max_length=8, default=presets.CHAT)
+    way_in = models.CharField(max_length=8, blank=True, default="", help_text="command, mention, reply or dm")
+    guild_id = models.BigIntegerField(null=True, blank=True)
+    channel_id = models.BigIntegerField(null=True, blank=True)
+    author_id = models.BigIntegerField(null=True, blank=True)
+    outcome = models.CharField(max_length=8, choices=Outcome.choices, default=Outcome.DONE)
+    answered_by = models.CharField(max_length=128, blank=True, default="")
+    failures = models.JSONField(default=list, blank=True, help_text="[model, reason] for each step that failed")
+    requests = models.PositiveIntegerField(default=0)
+    empty = models.PositiveIntegerField(default=0)
+    lookups = models.JSONField(default=list, blank=True)
+    input_tokens = models.PositiveIntegerField(default=0)
+    output_tokens = models.PositiveIntegerField(default=0)
+    seconds = models.FloatField(default=0)
+    media = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        db_table = "aichat_turn"
+        ordering = ("-created_at", "-pk")
+
+    def __str__(self) -> str:
+        return f"{self.created_at:%Y-%m-%d %H:%M} {self.capability} {self.outcome}"
