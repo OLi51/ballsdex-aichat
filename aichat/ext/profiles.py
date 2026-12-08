@@ -93,7 +93,8 @@ GEMMA_PROFILE = Profile(
     tool_rounds=3,
     rows_default=10,
     rows_max=30,
-    request_timeout=30.0,
+    # A slow free-tier Gemma 4 answer has taken 33 seconds; a hung request never answers at all.
+    request_timeout=45.0,
     job_timeout=300.0,
 )
 

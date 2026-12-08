@@ -40,7 +40,9 @@ from aichat.models import DailyUsage
 ALICE_NAME = "alice"
 ALICE = FakeUser(1, ALICE_NAME)
 BOB = FakeUser(2, "bob")
-ALL_QUESTIONS = {"lookup", "collection_order", "copies_order", "named", "specials", "favorites", "everything"}
+ALL_QUESTIONS = {
+    "lookup", "collection_order", "copies_order", "ordered", "named", "specials", "favorites", "everything"
+}
 
 
 @pytest.fixture
@@ -143,7 +145,7 @@ async def test_nothing_to_look_up_means_no_tool_declarations(server, lookups):
 
 
 async def test_a_sure_lookup_runs_first_and_the_reply_takes_one_request(server, lookups):
-    server(decision("collection", collection_order=("rarest", 0.93)))
+    server(decision("collection", collection_order=("rarest", 0.93), ordered=0.96))
     cog = await make_cog(decide_lookups=True)
     gemini = install_gemini(lambda *a: FakeResponse(text="Your rarest is Chad."))
     message = await say(cog, ALICE, "what's my rarest?")
@@ -171,7 +173,7 @@ async def test_the_lookup_note_is_not_stored_in_the_history(server, lookups):
 
 
 async def test_flags_and_a_full_list_become_arguments(server, lookups):
-    server(decision("copies", copies_order=("best_attack", 0.9), specials=0.97, everything=0.95))
+    server(decision("copies", copies_order=("strongest", 0.9), ordered=0.96, specials=0.97, everything=0.95))
     cog = await make_cog(decide_lookups=True)
     install_gemini(lambda *a: FakeResponse(text="ok"))
     await say(cog, ALICE, "list all my special copies by attack")
@@ -195,13 +197,13 @@ async def test_anything_unsure_is_left_to_function_calling(server, lookups):
     cog.cog_unload()
 
 
-def _answers(lookup="collection", confidence=0.95, order=("count", 0.95), **flags):
+def _answers(lookup="collection", confidence=0.95, order=("count", 0.95), copies=("latest", 0.95), **flags):
     answers = {
         "lookup": ChoiceAnswer(choice=lookup, confidence=confidence, probabilities={lookup: confidence}),
         "collection_order": ChoiceAnswer(choice=order[0], confidence=order[1], probabilities={order[0]: order[1]}),
-        "copies_order": ChoiceAnswer(choice="recent", confidence=0.95, probabilities={"recent": 0.95}),
+        "copies_order": ChoiceAnswer(choice=copies[0], confidence=copies[1], probabilities={copies[0]: copies[1]}),
     }
-    for key in ("named", "specials", "favorites", "everything"):
+    for key in ("ordered", "named", "specials", "favorites", "everything"):
         p = flags.get(key, 0.03)
         answers[key] = NoulAnswer(noul=p, confidence=max(p, 1 - p))
     return answers
@@ -218,7 +220,10 @@ ALLOWED = {"get_my_collection", "get_my_instances", "get_my_balance", "get_ball_
         (_answers("balance"), (True, "get_my_balance")),
         (_answers("collection"), (True, "get_my_collection")),
         (_answers("collection", confidence=0.6), (True, None)),
-        (_answers("collection", order=("rarest", 0.5)), (True, None)),
+        (_answers("collection", ordered=0.95, order=("rarest", 0.5)), (True, None)),
+        (_answers("collection", ordered=0.5), (True, None)),
+        (_answers("copies", ordered=0.95, copies=("strongest", 0.6)), (True, None)),
+        (_answers("copies", ordered=0.95, copies=("best_attack", 0.95)), (True, None)),
         (_answers("collection", named=0.97), (True, None)),
         (_answers("collection", named=0.4), (True, None)),
         (_answers("collection", favorites=0.5), (True, None)),
@@ -233,6 +238,24 @@ ALLOWED = {"get_my_collection", "get_my_instances", "get_my_balance", "get_ball_
 def test_read_plan(answers, expected):
     plan = read_plan(answers, ALLOWED, 100)
     assert (plan.tools, plan.lookup) == expected
+
+
+@pytest.mark.parametrize(
+    ("answers", "args"),
+    [
+        # No order asked: the tool's own default, whatever order Decision would have picked.
+        (_answers("collection", order=("rarest", 0.4)), {"sort_by": "count"}),
+        (_answers("copies", copies=("strongest", 0.4)), {"sort_by": "recent"}),
+        (_answers("collection", ordered=0.95, order=("rarest", 0.9)), {"sort_by": "rarest"}),
+        # The copies' orders are offered under the collection's words and sent as the tool's keys.
+        (_answers("copies", ordered=0.95, copies=("strongest", 0.9)), {"sort_by": "best_attack"}),
+        (_answers("copies", ordered=0.95, copies=("frailest", 0.9), favorites=0.96), {
+            "sort_by": "worst_health", "favorites_only": True
+        }),
+    ],
+)
+def test_read_plan_arguments(answers, args):
+    assert read_plan(answers, ALLOWED, 100).args == args
 
 
 async def test_a_blocked_input_is_left_to_function_calling(server, lookups):

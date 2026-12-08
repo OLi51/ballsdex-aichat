@@ -62,6 +62,10 @@ CONFIDENT = 0.85
 # How much of the conversation Decision reads, newest first. The last message decides; the ones
 # before it are there for follow-ups such as "and the rarest?".
 INPUT_TOKENS = 1_200
+# Google counts a Decision request at about 1.2 times aichat's estimate (1,045 tokens reported for
+# 865 estimated, the questions' structure counting for more than their JSON), so the pacer uses
+# this until the real count comes back.
+ESTIMATE_FACTOR = 1.25
 # Only for tests and live checks against another server.
 BASE_URL: str | None = None
 
@@ -113,18 +117,25 @@ _COLLECTION_ORDER = {
     "strongest": "Highest attack first.",
     "toughest": "Highest health first.",
 }
+# Offered under the same words as the collection's orders: against Google, "strongest" came back
+# surer than "best_attack" did. Option ID -> (sort_by, description).
 _COPIES_ORDER = {
-    "recent": "Latest catches first. Also when no particular order is asked for.",
-    "oldest": "Earliest catches first.",
-    "best_attack": "Highest attack first.",
-    "best_health": "Highest health first.",
-    "worst_attack": "Lowest attack first.",
-    "worst_health": "Lowest health first.",
-    "rarest": "Rarest first.",
+    "latest": ("recent", "Latest catches first."),
+    "earliest": ("oldest", "Earliest catches first."),
+    "strongest": ("best_attack", "Highest attack first."),
+    "toughest": ("best_health", "Highest health first."),
+    "weakest": ("worst_attack", "Lowest attack first."),
+    "frailest": ("worst_health", "Lowest health first."),
+    "rarest": ("rarest", "Rarest first."),
 }
-assert set(_COLLECTION_ORDER) == set(COLLECTION_SORTS) and set(_COPIES_ORDER) == set(INSTANCE_SORTS)
+assert set(_COLLECTION_ORDER) == set(COLLECTION_SORTS)
+assert {sort for sort, _ in _COPIES_ORDER.values()} == set(INSTANCE_SORTS)
+# The order each lookup uses when the message asks for none: the tools' own defaults.
+_DEFAULT_ORDER = {"collection": "count", "copies": "recent"}
 
-# Yes/no questions: ID -> (question, meaning of yes, meaning of no).
+# Yes/no questions: ID -> (question, meaning of yes, meaning of no). Asked against Google,
+# "does it ask only about favourites?" came back unsure (0.35 to 0.55) on messages that never
+# mention them; "does it mention them?" comes back sure either way.
 _FLAGS: dict[str, tuple[str, str, str]] = {
     "named": (
         (
@@ -134,15 +145,23 @@ _FLAGS: dict[str, tuple[str, str, str]] = {
         "It names collectibles, as in 'my Frances' or 'how many Germany do I have'.",
         "It names none.",
     ),
+    "ordered": (
+        (
+            "Does the last message ask for a ranking or an order, such as rarest, strongest, weakest, "
+            "latest or most?"
+        ),
+        "It asks for a ranking or an order.",
+        "It asks for no particular order.",
+    ),
     "specials": (
-        "Does the last message ask only about special or event copies?",
-        "Only special or event copies.",
-        "Not only those.",
+        "Does the last message mention special or event copies?",
+        "It mentions special or event copies.",
+        "It doesn't mention them.",
     ),
     "favorites": (
-        "Does the last message ask only about the speaker's favourites?",
-        "Only favourites.",
-        "Not only favourites.",
+        "Does the last message mention favourites: copies the speaker marked as favourite?",
+        "It mentions favourites.",
+        "It doesn't mention favourites.",
     ),
     "everything": (
         "Does the last message ask for a full list, or for more than about ten items?",
@@ -191,7 +210,7 @@ def questions(allowed: set[str]) -> dict[str, dict]:
             "type": "choice",
             "instructions": "If the last message is about the speaker's individual copies, which order "
             "answers it best?",
-            "criteria": _COPIES_ORDER,
+            "criteria": {option: description for option, (_, description) in _COPIES_ORDER.items()},
         },
     }
     for key, (question, yes, no) in _FLAGS.items():
@@ -265,10 +284,18 @@ def read_plan(answers: dict, allowed: set[str], rows_max: int) -> Plan:
     named = _yes(answers, "named")
     if named is not False:
         return Plan(reason=f"function calling: {said}, but {'a name' if named else 'maybe a name'} to read")
-    order, order_confidence = _choice(answers, f"{choice}_order")
-    if order is None or order_confidence < CONFIDENT:
-        return Plan(reason=f"function calling: {said}, but the order is unclear ({order} at {order_confidence:.2f})")
-    args: dict[str, Any] = {"sort_by": order}
+    ordered = _yes(answers, "ordered")
+    if ordered is None:
+        return Plan(reason=f"function calling: {said}, but unsure whether it asks for an order")
+    if ordered:
+        order, order_confidence = _choice(answers, f"{choice}_order")
+        sort = order if choice == "collection" else _COPIES_ORDER.get(order or "", (None, ""))[0]
+        if sort is None or order_confidence < CONFIDENT:
+            return Plan(reason=f"function calling: {said}, but the order is unclear ({order} at {order_confidence:.2f})")
+        how = f"{order} at {order_confidence:.2f}"
+    else:
+        sort, how = _DEFAULT_ORDER[choice], "no order asked"
+    args: dict[str, Any] = {"sort_by": sort}
     for flag, arg in (("specials", "specials_only"), ("favorites", "favorites_only")):
         value = _yes(answers, flag)
         if value is None:
@@ -280,7 +307,7 @@ def read_plan(answers: dict, allowed: set[str], rows_max: int) -> Plan:
         return Plan(reason=f"function calling: {said}, but unsure how many")
     if everything:
         args["limit"] = rows_max
-    return Plan(lookup=tool, args=args, reason=f"{said}, {order} at {order_confidence:.2f}")
+    return Plan(lookup=tool, args=args, reason=f"{said}, {how}")
 
 
 def decision_client(api_key: str, timeout_seconds: float | None = None) -> genai.Client:
@@ -363,7 +390,7 @@ class Decider:
     async def _plan(self, api_key: str, history: list[types.Content], allowed: set[str], rows_max: int) -> Plan:
         text = conversation_text(history)
         asked = questions(allowed)
-        estimate = text_tokens(text) + text_tokens(json.dumps(asked))
+        estimate = int((text_tokens(text) + text_tokens(json.dumps(asked))) * ESTIMATE_FACTOR)
         why_not = self.unavailable(estimate)
         if why_not:
             return Plan(reason=f"Decision not asked: {why_not}")

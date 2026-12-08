@@ -342,6 +342,6 @@ async def test_a_model_that_refuses_the_thinking_level_is_asked_again_without_it
     assert len(gemini.requests) == 3 and gemini.requests[2][2].thinking_config is None
 
 
-def test_gemma_gives_each_request_thirty_seconds():
-    assert GEMMA_PROFILE.request_timeout == 30
+def test_gemma_gives_each_request_forty_five_seconds():
+    assert GEMMA_PROFILE.request_timeout == 45
     assert GEMMA_PROFILE.job_timeout == 300

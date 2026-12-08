@@ -59,7 +59,7 @@ Add this to your instance's `config/extra.toml`:
 
 ```toml
 [[ballsdex.packages]]
-location = "git+https://github.com/OLi51/ballsdex-aichat.git@1.7.0"
+location = "git+https://github.com/OLi51/ballsdex-aichat.git@1.7.1"
 path = "aichat"
 enabled = true
 ```
@@ -85,10 +85,13 @@ If you forget to bump the version in `extra.toml`, nothing changes — the pinne
 installed. Check the [releases page](https://github.com/OLi51/ballsdex-aichat/releases) for what's
 new; anything that needs a settings change or a migration is called out in the release notes.
 
+**1.7.1** needs no settings change or migration. Lookup planning has now been tried against Google:
+its questions are reworded so collection and copies lookups run ahead, where in 1.7.0 none did.
+Gemma requests get 45 seconds instead of 30, after a real answer took 33.
+
 **1.7.0 adds lookup planning** (see [Lookup planning](#lookup-planning-off-by-default)). Its
 migration adds one setting, `decide_lookups`, which is **off**, so nothing changes until you turn it
-on. It also needs google-genai 3.2.0 or later (the Docker build installs it). Lookup planning hasn't
-been tried against Google's real Decisions API yet: run the live check below before you rely on it.
+on. It also needs google-genai 3.2.0 or later (the Docker build installs it).
 
 **1.6.1** needs no settings change or migration. It makes the Gemma profile quicker and steadier:
 Gemma 4 is asked to think as little as it can before answering, each request gets 30 seconds
@@ -165,7 +168,7 @@ Every cap, per profile. Google's own free-tier limits are in brackets.
 | Conversation memory sent | `max_history`, at most ~8K tokens | `max_history`, at most ~1.5K tokens | `max_history` |
 | Requests per reply | up to 5 | up to 3 | up to 5 |
 | List lengths (default / most) | 25 / 100 | 10 / 30 | 25 / 100 |
-| Time allowed per request / per reply | 60 s / 180 s | 30 s / 300 s | 60 s / 180 s |
+| Time allowed per request / per reply | 60 s / 180 s | 45 s / 300 s | 60 s / 180 s |
 | Web search | no (see below) | no | Gemini 2.x and 1.5 only |
 
 The waiting-list door (`max_wait_seconds`), the queue of 30, the per-person cooldown and
@@ -230,7 +233,8 @@ from the chat models'. aichat acts on an answer only when Decision is at least 8
 The tools still go along with a looked-up result, so the model can call another one if the result
 doesn't answer the message. Under Gemma, a long result is cut to fit the request cap.
 
-Decision reads the newest ~1,200 tokens of the conversation. Its requests show in Daily usage as
+Decision reads the newest ~1,200 tokens of the conversation, and a request costs about 1,050 input
+tokens, so its per-minute token quota covers about 47 turns a minute. Its requests show in Daily usage as
 `gemini-decision-1` and **don't count against `daily_request_budget`**; aichat paces them to the
 free tier and stops asking at 9,500 a day. When Decision can't help, the turn goes ahead with
 function calling and nothing is lost but the saving:
@@ -245,10 +249,12 @@ function calling and nothing is lost but the saving:
 Every turn logs its plan as `Lookup plan: …`, with Decision's choice, its confidence and how long it
 took.
 
-**Not yet tried against Google.** Lookup planning was built against the Decisions API as Google
-documents it and as google-genai sends it, and tested against a stand-in server, but not against
-the real one. Before you turn it on, run `scripts/live_check.py decide` with your key (see
-[Development](#development)) and check the plans it prints look right.
+**Tried against Google** with the live check's 14 sample messages: Decision picked the right lookup
+for all of them, in 0.24 to 1.5 seconds each. aichat acted on 8: no tools for small talk, and a
+lookup run first for the balance, the events, and collection or copies questions such as "what's my
+rarest?", "show me my whole collection" and "what's my strongest special copy?". The other 6 went
+to function calling: two name a collectible, and on four Decision wasn't sure enough. To see it on
+your own key, run `scripts/live_check.py decide` (see [Development](#development)).
 
 ### Quota protection
 
@@ -371,7 +377,7 @@ Two scripts check the caps against reality:
 - `scripts/live_check.py` sends a few requests per built-in model with your own key
   (`GEMINI_API_KEY=...`), and reports Google's token counts next to the estimate, whether the model
   sends thinking text back, and whether it calls the tools properly. It then asks Gemini Decision 1
-  to plan nine sample messages and prints each answer, its confidence and the plan aichat would
+  to plan fourteen sample messages and prints each answer, its confidence and the plan aichat would
   make; `scripts/live_check.py decide` runs only that part.
 
 ### Releasing

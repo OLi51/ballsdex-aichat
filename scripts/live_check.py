@@ -12,7 +12,7 @@ What it checks, per model:
 Then it asks Gemini Decision 1 to plan a few sample messages, the way `decide_lookups` does,
 and prints each answer with its confidence next to the plan aichat would make from it.
 
-It makes about 3 requests per model (12 in all) and one Decision request per sample (9), well
+It makes about 3 requests per model (12 in all) and one Decision request per sample (14), well
 inside every free-tier limit. Nothing is stored. Run from the repository root:
 
     GEMINI_API_KEY=... uv run --group dev python scripts/live_check.py
@@ -83,6 +83,11 @@ DECISION_SAMPLES = [
     (["alice: what's Germany's attack stat?"], "collectible"),
     (["alice: what's my rarest countryball?", "bot: Your rarest is Chad: you have one.", "alice: and the strongest?"],
      "collection"),
+    (["alice: which of my favourites is the rarest?"], "copies"),
+    (["alice: show me my special ones"], "copies"),
+    (["alice: what did I catch last?"], "copies"),
+    (["alice: list my 5 weakest copies"], "copies"),
+    (["alice: what's my best roll on health?"], "copies"),
 ]
 
 
