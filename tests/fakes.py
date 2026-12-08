@@ -265,10 +265,25 @@ def completion(text=None, calls=(), usage=None):
 _message_ids = iter(range(10**17, 2 * 10**17))
 
 
-def sent_message(content, author=BOT_USER):
-    """A message as Discord returns it from a send: what a reply can point at."""
-    return SimpleNamespace(
-        id=next(_message_ids), author=author, content=content or "", mentions=[], role_mentions=[], channel_mentions=[]
+class SentMessage(SimpleNamespace):
+    """A message as Discord returns it from a send: what a reply can point at, and what gets edited."""
+
+    async def edit(self, **kwargs):
+        self.edits.append(kwargs)
+        if "content" in kwargs:
+            self.content = kwargs["content"] or ""
+
+
+def sent_message(content, author=BOT_USER, **kwargs):
+    return SentMessage(
+        id=next(_message_ids),
+        author=author,
+        content=content or "",
+        mentions=[],
+        role_mentions=[],
+        channel_mentions=[],
+        edits=[],
+        kwargs=kwargs,
     )
 
 
@@ -280,7 +295,7 @@ class FakeChannel:
 
     async def send(self, content=None, **kwargs):
         self.sent.append((content, kwargs))
-        message = sent_message(content)
+        message = sent_message(content, **kwargs)
         self.messages.append(message)
         return message
 
@@ -357,7 +372,7 @@ class FakeInteraction:
         class _Followup:
             async def send(self, content=None, ephemeral=False, **kwargs):
                 outer.log.append(("followup", {"content": content, "ephemeral": ephemeral, **kwargs}))
-                return sent_message(content) if kwargs.get("wait") else None
+                return sent_message(content, **kwargs) if kwargs.get("wait") else None
 
         self.response = _Response()
         self.followup = _Followup()

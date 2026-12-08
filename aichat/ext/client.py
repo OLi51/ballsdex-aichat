@@ -16,7 +16,7 @@ from .gemini_queue import ModelLimiters, RequestTooLargeError
 from .profiles import Profile
 from .quota import is_daily_quota_error, model_name, retry_delay
 from .tokens import TokenEstimator, data_tokens, request_tokens, text_tokens
-from .tools import ToolContext, build_tools, dispatch, shrink_result
+from .tools import MEDIA_TOOLS, ToolContext, build_tools, dispatch, shrink_result
 
 log = logging.getLogger("ballsdex.packages.aichat")
 
@@ -528,6 +528,8 @@ async def run_chat(
     facts: list[dict] | None = None,
     step_settings: dict[str, dict] | None = None,
     reply_tokens: int | None = None,
+    media: tuple[str, ...] = (),
+    on_media: Callable[[str, dict], Awaitable[dict]] | None = None,
 ) -> tuple[str, Path | None]:
     """
     Runs one full turn of conversation against Gemini and returns (reply text, optional image
@@ -584,6 +586,10 @@ async def run_chat(
 
     `step_settings` (2.0.0) holds each model's step settings, by the name in `models`: temperature,
     thinking and the rest (see generation). `reply_tokens` caps a reply whose step sets no cap.
+
+    `media` (2.0.0): the kinds of file the speaker may ask for, each offered as a tool whose call goes
+    to `on_media` (the cog queues the job; the file follows the reply). Lookup planning can leave the
+    lookups out, but never these.
     """
     profile = profile or _DEFAULT_PROFILE
     usage = usage if usage is not None else TurnUsage()
@@ -604,6 +610,7 @@ async def run_chat(
         fact_titles=tuple(f["title"] for f in facts),
         small=profile.small_context,
         question=_latest_text(history),
+        media=tuple(media) if on_media is not None else (),
     )
     ctx = ToolContext(
         facts=facts,
@@ -612,6 +619,7 @@ async def run_chat(
         rows_default=profile.rows_default,
         rows_max=profile.rows_max,
         commands=list(bot_commands or []),
+        media=on_media,
     )
     meter = _Meter(
         profile=profile,
@@ -634,6 +642,9 @@ async def run_chat(
     base_tools: list[types.Tool] = []
     if decls and plan.tools:
         base_tools.append(types.Tool(function_declarations=decls))
+    elif media_decls := [d for d in decls if d.name in MEDIA_TOOLS]:
+        # Planning found no lookup to make, but a file may still be asked for.
+        base_tools.append(types.Tool(function_declarations=media_decls))
 
     # Build the ordered list of (model, toolset) attempts. For a search-capable model with web
     # search enabled, try it WITH search first, then plain; every model always has a plain attempt.

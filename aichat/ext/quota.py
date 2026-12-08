@@ -39,6 +39,11 @@ def quota_day() -> datetime.date:
     return datetime.datetime.now(_QUOTA_TZ).date()
 
 
+def quota_day_start() -> datetime.datetime:
+    """When today (quota_day) began, as an aware moment: where a day's count of records starts."""
+    return datetime.datetime.combine(quota_day(), datetime.time.min, tzinfo=_QUOTA_TZ)
+
+
 class BudgetExhaustedError(Exception):
     """Raised when the configured daily API request budget is used up."""
 

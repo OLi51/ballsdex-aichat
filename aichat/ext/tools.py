@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from datetime import timezone as dt_timezone
 from functools import lru_cache
 from pathlib import Path
+from typing import Awaitable, Callable
 
 from django.db.models import Count, Max, Q
 from django.db.models.functions import Length
@@ -14,6 +15,7 @@ from bd_models.models import Ball, BallInstance, Special
 from bd_models.models import Player as PlayerModel
 from settings.models import settings
 
+from ..presets import IMAGE, SONG, SPEECH
 from .tokens import data_tokens
 
 log = logging.getLogger("ballsdex.packages.aichat")
@@ -42,6 +44,9 @@ class ToolContext:
     commands: list[dict] = field(default_factory=list)
     # The owner's facts marked "When asked" (2.0.0), {"title": ..., "text": ...}, for look_up_facts.
     facts: list[dict] = field(default_factory=list)
+    # Media (2.0.0): the cog's answer to make_image, make_song and say_aloud, given the kind and what
+    # the model asked for. It checks the route's guards and queues the job (media.MediaDesk.ask).
+    media: Callable[[str, dict], Awaitable[dict]] | None = None
 
     def rows(self, limit, default: int | None = None, cap: int | None = None) -> int:
         """The model's `limit`, or the default, kept within 1 and the cap. Tolerates 25.0 and "25"."""
@@ -385,6 +390,29 @@ async def look_up_facts(ctx: ToolContext, title: str | None = None) -> dict:
     return {"titles": [f["title"] for f in facts], "note": "Ask again with one of these titles."}
 
 
+# The media tools (2.0.0) and what each makes. A call only asks for the file: it is made after the
+# reply is sent, and follows it (see media.py).
+MEDIA_TOOLS = {"make_image": IMAGE, "make_song": SONG, "say_aloud": SPEECH}
+
+
+async def _ask_media(ctx: ToolContext, capability: str, args: dict) -> dict:
+    if ctx.media is None:
+        return {"error": "Making files is off on this server."}
+    return await ctx.media(capability, {k: v for k, v in args.items() if v not in (None, "")})
+
+
+async def make_image(ctx: ToolContext, prompt: str) -> dict:
+    return await _ask_media(ctx, IMAGE, {"prompt": prompt})
+
+
+async def make_song(ctx: ToolContext, prompt: str, lyrics: str | None = None, seconds=None) -> dict:
+    return await _ask_media(ctx, SONG, {"prompt": prompt, "lyrics": lyrics, "seconds": seconds})
+
+
+async def say_aloud(ctx: ToolContext, text: str) -> dict:
+    return await _ask_media(ctx, SPEECH, {"text": text})
+
+
 async def list_special_events() -> dict:
     """
     Every non-hidden special event, each flagged as currently active or not.
@@ -611,6 +639,48 @@ def _decl_facts(titles: tuple[str, ...], short: bool = False) -> types.FunctionD
     )
 
 
+_DECL_MAKE_IMAGE = types.FunctionDeclaration(
+    name="make_image",
+    description="Make a picture and post it after your reply. Only when someone asks for a picture.",
+    parameters_json_schema={
+        "type": "object",
+        "properties": {
+            "prompt": {
+                "type": "string",
+                "description": "The picture, described in English in one or two sentences: subject, style, mood.",
+            }
+        },
+        "required": ["prompt"],
+    },
+)
+
+_DECL_MAKE_SONG = types.FunctionDeclaration(
+    name="make_song",
+    description="Make a short song and post it after your reply. Only when someone asks for a song.",
+    parameters_json_schema={
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string", "description": "Genre, mood and instruments, in English, comma-separated."},
+            "lyrics": {"type": "string", "description": "The words to sing, if any. Leave out for an instrumental."},
+            "seconds": {"type": "integer", "description": "How long, if they said."},
+        },
+        "required": ["prompt"],
+    },
+)
+
+_DECL_SAY_ALOUD = types.FunctionDeclaration(
+    name="say_aloud",
+    description="Read text aloud, posted as a voice clip after your reply. Only when someone asks to hear it.",
+    parameters_json_schema={
+        "type": "object",
+        "properties": {"text": {"type": "string", "description": "Exactly what to say."}},
+        "required": ["text"],
+    },
+)
+
+_MEDIA_DECLS = {IMAGE: _DECL_MAKE_IMAGE, SONG: _DECL_MAKE_SONG, SPEECH: _DECL_SAY_ALOUD}
+
+
 _CTX_AWARE = {
     "get_my_collection",
     "get_my_instances",
@@ -619,6 +689,7 @@ _CTX_AWARE = {
     "search_collectibles",
     "list_bot_commands",
     "look_up_facts",
+    *MEDIA_TOOLS,
 }
 _HANDLERS = {
     "list_bot_commands": list_bot_commands,
@@ -630,6 +701,9 @@ _HANDLERS = {
     "search_collectibles": search_collectibles,
     "get_ball_image": get_ball_image,
     "look_up_facts": look_up_facts,
+    "make_image": make_image,
+    "make_song": make_song,
+    "say_aloud": say_aloud,
 }
 
 # --- Small-context mode (2.0.0) ---
@@ -646,6 +720,9 @@ SHORT_DESCRIPTIONS = {
     "get_ball_info": "One collectible's stats. Lower rarity is rarer.",
     "search_collectibles": "Collectibles whose name has a fragment, rarest first.",
     "get_ball_image": "Attach one collectible's artwork to the reply.",
+    "make_image": "Make a picture someone asked for. Prompt in English.",
+    "make_song": "Make a song someone asked for. Prompt: genre, mood, instruments.",
+    "say_aloud": "Read text aloud as a voice clip, when asked.",
 }
 
 # The words that point at each lookup, as the start of a word ("collect" finds "collection").
@@ -658,6 +735,9 @@ _TOPICS: dict[str, tuple[str, ...]] = {
     "get_ball_info": ("stat", "rarity", "rare", "attack", "health", "hp", "abilit", "strong"),
     "search_collectibles": ("search", "find", "which", "list", "rarest", "name"),
     "get_ball_image": ("picture", "image", "art", "look like", "show", "pic", "card"),
+    "make_image": ("draw", "picture", "image", "paint", "art", "pic", "sketch", "make me", "generate", "photo"),
+    "make_song": ("song", "sing", "music", "tune", "compose", "melod", "rap", "jingle", "lyric"),
+    "say_aloud": ("say", "voice", "read", "speak", "aloud", "out loud", "pronounc", "hear"),
 }
 
 
@@ -710,6 +790,7 @@ def build_tools(
     fact_titles: tuple[str, ...] = (),
     small: bool = False,
     question: str | None = None,
+    media: tuple[str, ...] = (),
 ) -> tuple[list[types.FunctionDeclaration], set[str]]:
     """
     Build the tool set for a request based on the owner's settings.
@@ -729,6 +810,8 @@ def build_tools(
     `small` (2.0.0, small-context mode): short declarations, and only the ones `question` seems to
     want (choose_tools). What dispatch allows stays the whole set: a model that calls a lookup it
     wasn't offered this time still gets its answer.
+
+    `media` (2.0.0): the kinds of file this person may ask for (image, song, speech), each a tool.
     """
     decls = [_decl_collection(rows_default, rows_max), _decl_instances(rows_default, rows_max)]
     if commands:
@@ -743,6 +826,7 @@ def build_tools(
         decls.append(_DECL_IMAGE)
     if fact_titles:
         decls.append(_decl_facts(tuple(fact_titles), short=small))
+    decls += [_MEDIA_DECLS[kind] for kind in (IMAGE, SONG, SPEECH) if kind in media]
     allowed = {d.name for d in decls}
     if small:
         chosen = choose_tools(question or "", [d.name for d in decls])

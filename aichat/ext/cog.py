@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import functools
+import io
 import logging
 import math
 import re
@@ -23,11 +24,21 @@ from .client import FALLBACK_REPLY, TurnUsage, failure_reason, is_key_error, run
 from .decide import Decider
 from .gemini_queue import GeminiQueue, ModelLimiters, QueueFullError, TurnStats
 from .local import WARM_UP_SECONDS, LocalBusyError, LocalClient, LocalLimitError, LocalLine
+from .media import (
+    BUSY_MESSAGE,
+    FAIL_MESSAGE,
+    WORKING_MESSAGE,
+    MediaDesk,
+    MediaJob,
+    MediaOutcome,
+    MediaRoute,
+    load_media_routes,
+)
 from .quota import BudgetExhaustedError, ChainExhaustedError, DailyBudget, UserCooldown
 from .routing import ChatRoute, Lane, ProviderInfo, load_chat_route, order_lanes
 from .tokens import TokenEstimator, content_tokens
 from .. import overrides
-from ..models import AIChatSettings, ChatMessage, Fact, Turn
+from ..models import AIChatSettings, ChatMessage, Fact, Route, Turn
 
 if TYPE_CHECKING:
     from ballsdex.core.bot import BallsDexBot
@@ -114,6 +125,14 @@ def _message_text(message: discord.Message, bot_id: int) -> str:
     )
 
 
+def _can_manage(channel, member) -> bool:
+    """Whether a member has Manage Messages in a server channel (a media route's Who may use it)."""
+    try:
+        return bool(channel.permissions_for(member).manage_messages)
+    except Exception:
+        return False
+
+
 def _replied_to(message: discord.Message) -> discord.Message | None:
     """The message this one replies to, when Discord sent it along (not when it was deleted)."""
     resolved = getattr(getattr(message, "reference", None), "resolved", None)
@@ -188,6 +207,11 @@ class _Turn:
     # Every lane's try at it, added up (TurnUsage.add), and why the lanes that never started a
     # request couldn't take it.
     usage: TurnUsage = field(default_factory=TurnUsage)
+    # Media (2.0.0): whether the speaker has Manage Messages here, the media routes they may use this
+    # turn, and the files the model asked for, made once the reply is out.
+    can_manage: bool = False
+    media: dict[str, MediaRoute] = field(default_factory=dict)
+    jobs: list[MediaJob] = field(default_factory=list)
 
     @property
     def history_line(self) -> str:
@@ -418,6 +442,8 @@ class AIChat(commands.Cog):
         # Plain DMs: the one reconnect that adds the DM messages intent, and how that went.
         self._dm_task: asyncio.Task | None = None
         self.dm_status = "not needed"
+        # Generated media: guards, lines, and the jobs being made.
+        self.media = MediaDesk()
 
     def queue(self, name: str) -> GeminiQueue:
         queue = self._queues.get(name)
@@ -455,7 +481,7 @@ class AIChat(commands.Cog):
     def cog_unload(self):
         for queue in self._queues.values():
             queue.stop()
-        for task in (self._warm_task, self._dm_task):
+        for task in (self._warm_task, self._dm_task, *self.media.tasks):
             if task is not None:
                 task.cancel()
 
@@ -500,13 +526,18 @@ class AIChat(commands.Cog):
         self.dm_status = "received"
         log.info("Reconnected: plain DMs now reach the bot")
 
-    def _remember_sent(self, channel_id: int, messages: list):
+    def _remember_sent(self, channel_id: int, messages: list, latest: bool = True):
+        """
+        aichat's messages, which a reply answers. `latest`: the channel's latest AI message, which a
+        reply to needs no quote; a file that follows a reply isn't.
+        """
         for message in messages:
             message_id = getattr(message, "id", None)
             if message_id is None:
                 continue
             self._sent[message_id] = None
-            self._last_sent[channel_id] = message_id
+            if latest:
+                self._last_sent[channel_id] = message_id
         while len(self._sent) > SENT_KEPT:
             del self._sent[next(iter(self._sent))]
 
@@ -784,6 +815,8 @@ class AIChat(commands.Cog):
             on_usage=self.budget.record_tokens,
             usage=usage,
             bot_commands=await _command_rows(self.bot) if config.allow_commands_lookup else None,
+            media=tuple(turn.media),
+            on_media=functools.partial(self._media_call, turn) if turn.media else None,
         )
         if lane.provider.google:
             return await run_chat(
@@ -850,10 +883,15 @@ class AIChat(commands.Cog):
         send: Callable[..., Awaitable],
         typing: Callable[[], contextlib.AbstractAsyncContextManager],
     ):
-        """Answer an admitted turn, wait for it, send whatever came of it, and record the turn."""
+        """
+        Answer an admitted turn, wait for it, send whatever came of it, and record the turn. Files the
+        model asked for are made after the reply is sent, each in a task of its own (_make).
+        """
         started = time.monotonic()
         attachment_path = None
         outcome = Turn.Outcome.FAILED
+        sent = False
+        turn.media = await self._media_routes(turn)
         try:
             async with typing():
                 reply, attachment_path = await self._answer(config, route, turn)
@@ -868,33 +906,138 @@ class AIChat(commands.Cog):
             outcome = Turn.Outcome.GAVE_UP if reply == FALLBACK_REPLY else Turn.Outcome.DONE
         try:
             self._remember_sent(turn.channel_id, await _send_reply(send, reply, attachment_path))
+            sent = True
         finally:
             await self._record(config, turn, outcome, time.monotonic() - started)
+            self._start_media(config, route, turn, send, go=sent and outcome == Turn.Outcome.DONE)
 
-    async def _record(self, config: AIChatSettings, turn: _Turn, outcome: str, seconds: float):
-        """
-        One Turn row for the Overview (2.0.0): what the turn did, never what anyone said. Once an hour
-        at most, the rows older than the days kept go. A failure here is logged and nothing more: the
-        reply has been sent, and the record is only for looking back.
-        """
-        usage = turn.usage
+    async def _media_routes(self, turn: _Turn) -> dict[str, MediaRoute]:
+        """The media routes this speaker may use: on, working, and open to them (Who may use it)."""
         try:
-            await Turn.objects.acreate(
-                capability="chat",
+            routes = await load_media_routes()
+        except Exception as e:
+            log.warning(f"Couldn't read the media routes; no files this turn: {e!r}")
+            return {}
+        return {kind: r for kind, r in routes.items() if r.who != Route.Who.MANAGE_MESSAGES or turn.can_manage}
+
+    async def _media_call(self, turn: _Turn, capability: str, args: dict) -> dict:
+        """A media tool call from the turn's model: the guards' answer, and the job queued on the turn."""
+        route = turn.media.get(capability)
+        if route is None:
+            return {"error": "Making that is off here."}
+        return await self.media.ask(route, turn.author_id, args, turn.jobs)
+
+    def _start_media(self, config: AIChatSettings, route: ChatRoute, turn: _Turn, send, go: bool):
+        """The turn's files, each made in a task of its own; or, when the reply never went out, none."""
+        jobs, turn.jobs = turn.jobs, []
+        if not go:
+            for job in jobs:
+                self.media.drop(job)
+            return
+        chat_models = [(lane.provider, lane.models) for lane in route.lanes + route.then if not lane.provider.google]
+        for job in jobs:
+            task = asyncio.create_task(self._make(config, turn, job, send, chat_models))
+            self.media.tasks.add(task)
+            task.add_done_callback(self.media.tasks.discard)
+
+    async def _make(self, config: AIChatSettings, turn: _Turn, job: MediaJob, send, chat_models: list):
+        """
+        One file asked for in a turn: "Working on it…" (when the route says so), the file made by the
+        first step that can, that message edited into the file (or the route's failure message), and
+        a Turn row of the file's kind.
+        """
+        route = job.route
+        started = time.monotonic()
+        outcome = MediaOutcome()
+        posted = False
+        try:
+            working = None
+            if route.working_message:
+                with contextlib.suppress(discord.HTTPException):
+                    working = await send(WORKING_MESSAGE, allowed_mentions=NO_PINGS)
+            with contextlib.suppress(Exception):
+                await self.budget.refresh()
+            outcome = await self.media.produce(
+                job,
+                chat_models=chat_models,
+                on_request=self.budget.record,
+                used=self.budget.used,
+                daily_stop_percent=config.daily_stop_percent,
+            )
+            if outcome.file is not None:
+                file = discord.File(io.BytesIO(outcome.file.data), filename=outcome.file.filename)
+                if working is not None:
+                    await working.edit(content=None, attachments=[file])
+                    message = working
+                else:
+                    message = await send(file=file, allowed_mentions=NO_PINGS)
+                posted = True
+            else:
+                text = BUSY_MESSAGE if outcome.busy else (route.fail_message or FAIL_MESSAGE)
+                if working is not None:
+                    await working.edit(content=text)
+                    message = working
+                else:
+                    message = await send(text, allowed_mentions=NO_PINGS)
+            self._remember_sent(turn.channel_id, [message], latest=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.error(f"Couldn't post the {job.capability} for {turn.author_name}: {e!r}")
+            if outcome.file is not None:
+                outcome.failures.append(("discord", f"couldn't post it ({type(e).__name__})"))
+        finally:
+            self.media.drop(job)
+            seconds = time.monotonic() - started
+            if posted:
+                log.info(
+                    f"Made a {job.capability} for {turn.author_name} with {outcome.answered_by} in {seconds:.1f} s"
+                    f" ({len(outcome.file.data) // 1024} KB)"
+                )
+            await self._write_turn(
+                config,
+                capability=job.capability,
                 way_in=turn.way_in,
                 guild_id=turn.guild_id,
                 channel_id=turn.channel_id,
-                author_id=turn.author_id,
-                outcome=outcome,
-                answered_by=(usage.answered_by or "")[:128],
-                failures=[list(f) for f in usage.failed],
-                requests=usage.requests,
-                empty=usage.empty,
-                lookups=list(usage.lookups),
-                input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
+                author_id=job.author_id,
+                outcome=Turn.Outcome.DONE if posted else Turn.Outcome.FAILED,
+                answered_by=outcome.answered_by[:128] if posted else "",
+                failures=[list(f) for f in outcome.failures],
+                requests=outcome.requests,
                 seconds=round(seconds, 2),
+                media=[{"file": outcome.file.filename, "bytes": len(outcome.file.data)}] if posted else [],
             )
+
+    async def _record(self, config: AIChatSettings, turn: _Turn, outcome: str, seconds: float):
+        """One Turn row for a chat turn (2.0.0): what it did, never what anyone said."""
+        usage = turn.usage
+        await self._write_turn(
+            config,
+            capability="chat",
+            way_in=turn.way_in,
+            guild_id=turn.guild_id,
+            channel_id=turn.channel_id,
+            author_id=turn.author_id,
+            outcome=outcome,
+            answered_by=(usage.answered_by or "")[:128],
+            failures=[list(f) for f in usage.failed],
+            requests=usage.requests,
+            empty=usage.empty,
+            lookups=list(usage.lookups),
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            seconds=round(seconds, 2),
+        )
+
+    async def _write_turn(self, config: AIChatSettings, **fields):
+        """
+        One Turn row for the Overview. Once an hour at most, the rows older than the days kept go. A
+        failure here is logged and nothing more: the reply has been sent, and the record is only for
+        looking back.
+        """
+        try:
+            await Turn.objects.acreate(**fields)
             if time.monotonic() - self._pruned_at > PRUNE_EVERY:
                 self._pruned_at = time.monotonic()
                 days = max(overrides.get(config, "turn_days"), 1)
@@ -961,6 +1104,7 @@ class AIChat(commands.Cog):
         turn = _Turn(
             message.channel.id, message.author.id, message.author.display_name, text,
             way_in=way_in, guild_id=message.guild.id if message.guild else None,
+            can_manage=not is_dm and _can_manage(message.channel, message.author),
         )
         try:
             await self._converse(config, route, turn, message.channel.send, message.channel.typing)
@@ -1028,6 +1172,7 @@ class AIChat(commands.Cog):
         turn = _Turn(
             interaction.channel_id, interaction.user.id, interaction.user.display_name, text,
             way_in="command", guild_id=interaction.guild_id,
+            can_manage=not is_dm and bool(getattr(getattr(interaction, "permissions", None), "manage_messages", False)),
         )
         try:
             await interaction.response.defer(thinking=True)

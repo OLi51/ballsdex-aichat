@@ -97,6 +97,11 @@ class ProviderInfo:
     warm_up: bool = True
     keep_alive: str = "minutes"
     keep_alive_minutes: int = 30
+    # Custom HTTP only (media.py).
+    http_method: str = "POST"
+    body_template: str = ""
+    result_path: str = ""
+    result_kind: str = "base64"
 
     @property
     def google(self) -> bool:
@@ -135,6 +140,10 @@ class ProviderInfo:
             warm_up=provider.warm_up,
             keep_alive=provider.keep_alive,
             keep_alive_minutes=provider.keep_alive_minutes,
+            http_method=provider.http_method,
+            body_template=provider.body_template,
+            result_path=provider.result_path,
+            result_kind=provider.result_kind,
         )
 
 
