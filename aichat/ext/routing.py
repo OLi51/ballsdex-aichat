@@ -31,6 +31,8 @@ from ..presets import (
     CHAT,
     CRISSCROSS,
     GOOGLE,
+    KEEP_ALWAYS,
+    KEEP_MINUTES,
     OPENAI,
     ROUND_ROBIN,
     paced,
@@ -47,6 +49,11 @@ log = logging.getLogger("ballsdex.packages.aichat")
 # A request cap under this is a small model: Gemma's three rounds and short lookups. It is what a
 # local context of ROOMY_CONTEXT leaves after the reply's share, so 1.x's local rule still holds.
 ROOMY_REQUEST = ROOMY_CONTEXT - ROOMY_CONTEXT // REPLY_SHARE
+
+# Small-context mode, when the settings leave it to the model: on for a context under this, so for a
+# request cap under what it leaves after the reply's share.
+SMALL_CONTEXT = 8_192
+SMALL_REQUEST = SMALL_CONTEXT - SMALL_CONTEXT // REPLY_SHARE
 
 # History sent with a turn, when the settings leave it to the model: a quarter of the largest request
 # (an eighth where Google meters tokens a minute: every tool round re-sends it), at most this much.
@@ -94,6 +101,20 @@ class ProviderInfo:
     @property
     def google(self) -> bool:
         return self.kind == GOOGLE
+
+    @property
+    def keep_alive_value(self) -> str | int | None:
+        """
+        What a request asks the server to keep the model loaded for (Ollama's keep_alive): only on
+        this machine or network, where the owner runs the server; a hosted gateway gets nothing.
+        """
+        if not self.own_server:
+            return None
+        if self.keep_alive == KEEP_MINUTES:
+            return f"{max(self.keep_alive_minutes, 1)}m"
+        if self.keep_alive == KEEP_ALWAYS:
+            return -1
+        return None
 
     @property
     def own_server(self) -> bool:
@@ -199,6 +220,10 @@ def lane_profile(provider: ProviderInfo, steps: list["Step"], config: "AIChatSet
     limits = [c for c in (cap, tpm) if c]
     max_request = min(limits) if limits else None
     small = max_request is not None and max_request < ROOMY_REQUEST
+    if config.small_context == "auto":
+        small_context = max_request is not None and max_request < SMALL_REQUEST
+    else:
+        small_context = config.small_context == "on"
 
     rounds = config.tool_rounds or (3 if small else 5)
     rows_max = config.rows_max or (30 if small else 100)
@@ -223,6 +248,7 @@ def lane_profile(provider: ProviderInfo, steps: list["Step"], config: "AIChatSet
         job_timeout=job_timeout,
         rates=rates,
         daily_stops=stops,
+        small_context=small_context,
     )
 
 

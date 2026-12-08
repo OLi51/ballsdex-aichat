@@ -70,6 +70,9 @@ REASONING_EFFORT = {
     types.ThinkingLevel.HIGH: "high",
 }
 
+# Servers that refused keep_alive (a 400 naming it): sent without it from then on.
+_KEEP_ALIVE_REFUSED: set[str] = set()
+
 # Loading a model is the slow part of a cold start (38 s for gemma4:e4b on the first test machine),
 # so the warm-up waits at least this long.
 WARM_UP_SECONDS = 180.0
@@ -214,8 +217,10 @@ def from_reply(data: dict) -> types.GenerateContentResponse:
     if text or not parts:
         parts.append(types.Part.from_text(text=text))
     usage = data.get("usage") or {}
+    # "length": the reply stopped at max_tokens (run_chat says so in the log).
+    finish = types.FinishReason.MAX_TOKENS if choices[0].get("finish_reason") == "length" else None
     return types.GenerateContentResponse(
-        candidates=[types.Candidate(content=types.Content(role="model", parts=parts))],
+        candidates=[types.Candidate(content=types.Content(role="model", parts=parts), finish_reason=finish)],
         usage_metadata=types.GenerateContentResponseUsageMetadata(
             prompt_token_count=usage.get("prompt_tokens"), candidates_token_count=usage.get("completion_tokens")
         ),
@@ -240,11 +245,24 @@ class LocalClient:
     `model` arrives as "<provider>:<name>", as Daily usage counts it; the server gets the name.
     """
 
-    def __init__(self, *, base_url: str, api_key: str = "", timeout: float, context_tokens: int):
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str = "",
+        timeout: float,
+        context_tokens: int,
+        keep_alive: str | int | None = None,
+        headers: dict[str, str] | None = None,
+    ):
         self.url = chat_url(base_url)
         self.api_key = api_key.strip()
         self.timeout = timeout
         self.context_tokens = context_tokens
+        # 2.0.0: how long the server keeps the model loaded after this request ("30m", or -1 for
+        # always), for a server on this machine or network. None leaves it to the server.
+        self.keep_alive = keep_alive
+        self.headers = dict(headers or {})
         self.aio = SimpleNamespace(models=self)
 
     async def generate_content(
@@ -252,6 +270,7 @@ class LocalClient:
     ) -> types.GenerateContentResponse:
         system = _system_text(config.system_instruction)
         decls = [d for tool in config.tools or [] for d in tool.function_declarations or []]
+        estimate = request_tokens(system, decls, contents)
         body: dict[str, Any] = {
             "model": model_name(model),
             "messages": to_messages(system, contents),
@@ -265,9 +284,31 @@ class LocalClient:
             # A server that refuses it answers 400 about "reasoning"; run_chat then asks again
             # without a thinking level, and never sends this model one again.
             body["reasoning_effort"] = effort
+        body.update(self._generation(config, estimate))
         response = from_reply(await self._post(body))
-        self._check_truncation(model, response, request_tokens(system, decls, contents))
+        self._check_truncation(model, response, estimate)
         return response
+
+    def _generation(self, config: types.GenerateContentConfig, estimate: int) -> dict[str, Any]:
+        """
+        The step's generation settings (client.generation) as OpenAI request fields. The output cap is
+        kept inside what the context leaves after the request: vLLM refuses a request whose prompt and
+        cap together pass its context, where Ollama and llama.cpp just stop there.
+        """
+        fields: dict[str, Any] = {}
+        if config.temperature is not None:
+            fields["temperature"] = config.temperature
+        if config.top_p is not None:
+            fields["top_p"] = config.top_p
+        if config.max_output_tokens:
+            room = max(self.context_tokens - estimate, self.context_tokens // REPLY_SHARE)
+            fields["max_tokens"] = min(config.max_output_tokens, room)
+        if config.stop_sequences:
+            fields["stop"] = list(config.stop_sequences)
+        extra = config.http_options.extra_body if config.http_options is not None else None
+        if extra:
+            fields.update(extra)
+        return fields
 
     async def warm_up(self, model: str) -> float:
         """
@@ -286,7 +327,22 @@ class LocalClient:
         return time.monotonic() - started
 
     async def _post(self, body: dict) -> dict:
-        headers = {"content-type": "application/json"}
+        """
+        One request. keep_alive goes with it where set; a server that refuses the field (a 400 that
+        names it) is asked again without it, and never sent it again.
+        """
+        if self.keep_alive is not None and self.url not in _KEEP_ALIVE_REFUSED:
+            try:
+                return await self._send({**body, "keep_alive": self.keep_alive})
+            except genai_errors.APIError as e:
+                if e.code != 400 or "keep_alive" not in str(e):
+                    raise
+                _KEEP_ALIVE_REFUSED.add(self.url)
+                log.warning(f"{self.url} refused keep_alive; the server's own setting applies from now on: {e}")
+        return await self._send(body)
+
+    async def _send(self, body: dict) -> dict:
+        headers = {"content-type": "application/json", **self.headers}
         if self.api_key:
             headers["authorization"] = f"Bearer {self.api_key}"
         # trust_env stays off (aiohttp's default): a proxy set for the bot's own traffic has no

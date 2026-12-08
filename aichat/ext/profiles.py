@@ -53,6 +53,8 @@ class Profile:
     # A model not named here gets requests_per_minute, tokens_per_minute and daily_stop above.
     rates: dict[str, tuple[int, int | None]] = field(default_factory=dict, compare=False)
     daily_stops: dict[str, int | None] = field(default_factory=dict, compare=False)
+    # 2.0.0, small-context mode: short tool declarations, only those the message seems to want.
+    small_context: bool = field(default=False, compare=False)
 
     def stop_for(self, model: str) -> int | None:
         return self.daily_stops.get(model, self.daily_stop)

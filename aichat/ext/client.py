@@ -97,6 +97,19 @@ class TurnUsage:
             f"{self.input_tokens:,} in / {self.output_tokens:,} out tokens{plan}"
         )
 
+    def add(self, other: "TurnUsage"):
+        """Count another lane's try at the same turn (2.0.0: one Turn record however many lanes tried)."""
+        self.requests += other.requests
+        self.input_tokens += other.input_tokens
+        self.output_tokens += other.output_tokens
+        self.models += other.models
+        self.failed += other.failed
+        self.empty += other.empty
+        if other.answered_by:
+            self.answered_by = other.answered_by
+            self.lookups = list(other.lookups)
+        self.plan = self.plan or other.plan
+
 
 @dataclass
 class _Meter:
@@ -188,15 +201,71 @@ def model_supports_search(model: str) -> bool:
     return any(tag in m for tag in ("gemini-2", "gemini-1.5"))
 
 
-def thinking_config(model: str) -> types.ThinkingConfig | None:
-    """The thinking level to ask `model` for, or None for the model's own default."""
+def thinking_config(model: str, level: str | None = None) -> types.ThinkingConfig | None:
+    """
+    The thinking level to ask `model` for, or None for the model's own default. `level` is the step's
+    own (2.0.0): "auto" (or none given) goes by THINKING_LEVELS; "none" is as little as the model
+    allows, which an OpenAI-compatible server gets as reasoning_effort "none".
+    """
     if model in _THINKING_REFUSED:
         return None
+    if level and level != "auto":
+        chosen = STEP_THINKING.get(level)
+        return types.ThinkingConfig(thinking_level=chosen) if chosen else None
     name = model_name(model).lower()
-    for pattern, level in THINKING_LEVELS.items():
+    for pattern, found in THINKING_LEVELS.items():
         if re.search(pattern, name):
-            return types.ThinkingConfig(thinking_level=level)
+            return types.ThinkingConfig(thinking_level=found)
     return None
+
+
+# A step's thinking setting (2.0.0) as a level.
+STEP_THINKING = {
+    "none": types.ThinkingLevel.MINIMAL,
+    "minimal": types.ThinkingLevel.MINIMAL,
+    "low": types.ThinkingLevel.LOW,
+    "medium": types.ThinkingLevel.MEDIUM,
+    "high": types.ThinkingLevel.HIGH,
+}
+
+# A step's safety setting (Google only) is one threshold for every category it can set.
+_HARM_CATEGORIES = (
+    types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+    types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+    types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+    types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+)
+
+
+def generation(step: dict | None, reply_tokens: int | None = None) -> dict[str, Any]:
+    """
+    A step's generation settings (2.0.0), as GenerateContentConfig fields: temperature, top_p, the
+    output cap (the step's own, else the reply length's), stop sequences, safety, and extra fields
+    for the request body (an OpenAI-compatible server's own options, or Google's). LocalClient reads
+    the same fields back into an OpenAI request. Anything unreadable is left out, with a warning,
+    rather than failing the turn.
+    """
+    step = step or {}
+    fields: dict[str, Any] = {}
+    for key, kind in (("temperature", float), ("top_p", float), ("max_output_tokens", int)):
+        if step.get(key) in (None, ""):
+            continue
+        try:
+            fields[key] = kind(step[key])
+        except (TypeError, ValueError):
+            log.warning(f"A step's {key} of {step[key]!r} couldn't be read, so it's left out")
+    if "max_output_tokens" not in fields and reply_tokens:
+        fields["max_output_tokens"] = reply_tokens
+    stop = step.get("stop")
+    if stop:
+        fields["stop_sequences"] = [stop] if isinstance(stop, str) else [str(s) for s in stop][:4]
+    safety = str(step.get("safety") or "").upper()
+    if safety in types.HarmBlockThreshold.__members__:
+        fields["safety_settings"] = [types.SafetySetting(category=c, threshold=safety) for c in _HARM_CATEGORIES]
+    extra = step.get("extra")
+    if isinstance(extra, dict) and extra:
+        fields["http_options"] = types.HttpOptions(extra_body=extra)
+    return fields
 
 
 def _is_thinking_refusal(exc: BaseException) -> bool:
@@ -256,6 +325,19 @@ async def _prefetch(
 def _label(model: str, tools: list[types.Tool]) -> str:
     """The model as the log names an attempt: "+search" when it went with Google Search grounding."""
     return model + (" +search" if any(t.google_search is not None for t in tools) else "")
+
+
+def _latest_text(history: list[types.Content]) -> str:
+    """The text of the latest message: what small-context mode picks its lookups by."""
+    if not history:
+        return ""
+    return " ".join(part.text for part in history[-1].parts or [] if part.text)
+
+
+def _cut_at_cap(response: types.GenerateContentResponse) -> bool:
+    """Whether the reply stopped at its output cap rather than where the model ended it."""
+    candidates = getattr(response, "candidates", None) or []
+    return bool(candidates) and getattr(candidates[0], "finish_reason", None) == types.FinishReason.MAX_TOKENS
 
 
 def _without_tools(config: types.GenerateContentConfig) -> types.GenerateContentConfig:
@@ -395,6 +477,8 @@ async def _run_once(
                 asked_again = True
                 continue
         if not calls or last_round:
+            if response.text and _cut_at_cap(response):
+                log.info(f"{model}'s reply stopped at its output cap; raise the reply length or the step's cap")
             return response.text or FALLBACK_REPLY, ctx.pending_attachment
 
         contents.append(_without_thoughts(response.candidates[0].content))
@@ -441,6 +525,9 @@ async def run_chat(
     decider: Decider | None = None,
     client: Any = None,
     bot_commands: list[dict] | None = None,
+    facts: list[dict] | None = None,
+    step_settings: dict[str, dict] | None = None,
+    reply_tokens: int | None = None,
 ) -> tuple[str, Path | None]:
     """
     Runs one full turn of conversation against Gemini and returns (reply text, optional image
@@ -491,15 +578,22 @@ async def run_chat(
 
     Tool exposure: the collection tools are always available (speaker's own data only), and so is
     the bot's command list when `bot_commands` is given (1.9.0); events, stats/search and artwork
-    are gated by the owner's settings.
+    are gated by the owner's settings. `facts` (2.0.0), the owner's facts marked "When asked", adds
+    look_up_facts. A profile in small-context mode sends short declarations, only those the latest
+    message seems to want (tools.choose_tools).
+
+    `step_settings` (2.0.0) holds each model's step settings, by the name in `models`: temperature,
+    thinking and the rest (see generation). `reply_tokens` caps a reply whose step sets no cap.
     """
     profile = profile or _DEFAULT_PROFILE
     usage = usage if usage is not None else TurnUsage()
+    step_settings = step_settings or {}
     if client is None:
         client = genai.Client(
             api_key=api_key, http_options=types.HttpOptions(timeout=int(profile.request_timeout * 1000))
         )
     exhausted_models = exhausted_models or set()
+    facts = [f for f in facts or [] if f.get("title")]
     decls, allowed = build_tools(
         allow_stats=allow_stats,
         allow_artwork=allow_artwork,
@@ -507,8 +601,12 @@ async def run_chat(
         rows_default=profile.rows_default,
         rows_max=profile.rows_max,
         commands=bool(bot_commands),
+        fact_titles=tuple(f["title"] for f in facts),
+        small=profile.small_context,
+        question=_latest_text(history),
     )
     ctx = ToolContext(
+        facts=facts,
         discord_id=discord_id,
         allowed=allowed,
         rows_default=profile.rows_default,
@@ -555,11 +653,13 @@ async def run_chat(
 
     while attempts:
         model, tools = attempts.popleft()
+        step = step_settings.get(model) or {}
         config = types.GenerateContentConfig(
             system_instruction=system_prompt,
             tools=tools or None,
-            thinking_config=thinking_config(model),
+            thinking_config=thinking_config(model, step.get("thinking")),
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+            **generation(step, reply_tokens),
         )
         lookups: list[str] = []
         try:

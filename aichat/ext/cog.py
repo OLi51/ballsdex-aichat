@@ -4,26 +4,29 @@ import logging
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable
 
 import discord
 from discord import app_commands
 from discord.ext import commands
+from django.utils import timezone
 from google.genai import types
 
 from ballsdex.core.utils.formatting import pagify
 from settings.models import settings
 
-from .client import FALLBACK_REPLY, TurnUsage, is_key_error, run_chat
+from .client import FALLBACK_REPLY, TurnUsage, failure_reason, is_key_error, run_chat
 from .decide import Decider
 from .gemini_queue import GeminiQueue, ModelLimiters, QueueFullError, TurnStats
 from .local import WARM_UP_SECONDS, LocalBusyError, LocalClient, LocalLimitError, LocalLine
 from .quota import BudgetExhaustedError, ChainExhaustedError, DailyBudget, UserCooldown
 from .routing import ChatRoute, Lane, ProviderInfo, load_chat_route, order_lanes
 from .tokens import TokenEstimator, content_tokens
-from ..models import AIChatSettings, ChatMessage, Fact
+from .. import overrides
+from ..models import AIChatSettings, ChatMessage, Fact, Turn
 
 if TYPE_CHECKING:
     from ballsdex.core.bot import BallsDexBot
@@ -54,6 +57,9 @@ TOO_BUSY_REPLY = "Lots of people are talking to me right now — try again in a 
 # so a reply containing a user, role or @everyone mention would actually ping it — and a user can
 # simply ask for one. Nothing the AI says should ever notify anyone.
 NO_PINGS = discord.AllowedMentions.none()
+
+# Old turn records are deleted at most this often, in seconds.
+PRUNE_EVERY = 3600.0
 
 _MENTION_RE = re.compile(r"<(@[!&]?|#)(\d{15,21})>")
 
@@ -149,6 +155,12 @@ class _Turn:
     author_id: int
     author_name: str
     text: str
+    # 2.0.0, for the turn's record: how it came in (command, mention, reply, dm), and the server.
+    way_in: str = ""
+    guild_id: int | None = None
+    # Every lane's try at it, added up (TurnUsage.add), and why the lanes that never started a
+    # request couldn't take it.
+    usage: TurnUsage = field(default_factory=TurnUsage)
 
     @property
     def history_line(self) -> str:
@@ -253,11 +265,36 @@ async def _send_reply(send: Callable[..., Awaitable], text: str, attachment_path
         await send(chunk, allowed_mentions=NO_PINGS, **kwargs)
 
 
-async def _always_facts() -> str:
-    """The facts sent with every message (2.0.0: one row each), in their order."""
-    rows = Fact.objects.filter(mode=Fact.Mode.ALWAYS).order_by("position", "pk").values_list("text", flat=True)
-    texts = [text.strip() async for text in rows]
-    return "\n\n".join(t for t in texts if t)
+async def _facts() -> tuple[str, list[dict]]:
+    """
+    The owner's facts (2.0.0: one row each), in their order: the text of those sent with every
+    message, and those marked "When asked", for look_up_facts.
+    """
+    always: list[str] = []
+    asked: list[dict] = []
+    rows = Fact.objects.exclude(mode=Fact.Mode.OFF).order_by("position", "pk").values_list("title", "text", "mode")
+    async for title, text, mode in rows:
+        text = (text or "").strip()
+        if not text:
+            continue
+        if mode == Fact.Mode.ALWAYS:
+            always.append(text)
+        else:
+            asked.append({"title": (title or "").strip() or f"Note {len(asked) + 1}", "text": text})
+    return "\n\n".join(always), asked
+
+
+def _lane_failure(exc: BaseException) -> str:
+    """Why a lane never got to ask its models, in a few words, for the turn's record."""
+    if isinstance(exc, LocalLimitError):
+        return "daily limit"
+    if isinstance(exc, ChainExhaustedError):
+        return "daily quota spent"
+    if isinstance(exc, BudgetExhaustedError):
+        return "budget spent" if "budget" in str(exc) else "daily stop"
+    if isinstance(exc, (QueueFullError, LocalBusyError)):
+        return "busy"
+    return failure_reason(exc)
 
 
 def _fit_history(history: list[types.Content], budget: int) -> list[types.Content]:
@@ -342,6 +379,8 @@ class AIChat(commands.Cog):
         self._warm_task: asyncio.Task | None = None
         # Round-robin's count of turns.
         self._turns = 0
+        # When old turn records were last deleted (time.monotonic()).
+        self._pruned_at = float("-inf")
 
     def queue(self, name: str) -> GeminiQueue:
         queue = self._queues.get(name)
@@ -403,6 +442,8 @@ class AIChat(commands.Cog):
             api_key=lane.provider.api_key,
             timeout=timeout or lane.profile.request_timeout,
             context_tokens=lane.provider.context_tokens,
+            keep_alive=lane.provider.keep_alive_value,
+            headers=lane.provider.headers,
         )
 
     def _admit(self, config: AIChatSettings, route: ChatRoute, user_id: int) -> str | None:
@@ -600,6 +641,7 @@ class AIChat(commands.Cog):
             log.warning(f"Turn for {turn.author_name} ({lane.name}) {why} after {elapsed:.1f} s: {usage.summary()}")
             raise
         finally:
+            turn.usage.add(usage)
             # The waiting-list door estimates a Google queue's wait, which local turns don't add to.
             if usage.requests and lane.provider.google:
                 self.stats(lane.name).observe(time.monotonic() - started, usage.requests, usage.input_tokens)
@@ -629,10 +671,13 @@ class AIChat(commands.Cog):
         One lane's request loop. A Google lane gets Google's extras (web search, lookup planning,
         daily-quota flags); an OpenAI-compatible one is paced only if its steps set a limit.
         """
-        facts = await _always_facts()
+        always, asked = await _facts()
         common = dict(
             models=chain,
-            system_prompt=_build_system_prompt(config.personality, speaker=turn.author_name, facts=facts),
+            system_prompt=_build_system_prompt(config.personality, speaker=turn.author_name, facts=always),
+            facts=asked,
+            step_settings=lane.step_settings,
+            reply_tokens=overrides.reply_tokens(config),
             history=history,
             discord_id=turn.author_id,
             allow_stats=config.allow_stats_lookup,
@@ -692,6 +737,9 @@ class AIChat(commands.Cog):
                 return await self._run_lane(config, lane, turn)
             except Exception as e:
                 errors.append((lane, e))
+                # A lane whose models were asked has its failures in its usage already.
+                if getattr(e, "failures", None) is None:
+                    turn.usage.failed.append((lane.name, _lane_failure(e)))
                 if index + 1 < len(lanes):
                     log.warning(f"{lane.name} couldn't answer, asking {lanes[index + 1].name} instead: {_brief(e)}")
                 elif len(lanes) > 1:
@@ -707,21 +755,57 @@ class AIChat(commands.Cog):
         send: Callable[..., Awaitable],
         typing: Callable[[], contextlib.AbstractAsyncContextManager],
     ):
-        """Answer an admitted turn, wait for it, and send whatever came of it."""
+        """Answer an admitted turn, wait for it, send whatever came of it, and record the turn."""
+        started = time.monotonic()
+        attachment_path = None
+        outcome = Turn.Outcome.FAILED
         try:
             async with typing():
                 reply, attachment_path = await self._answer(config, route, turn)
         except BudgetExhaustedError:
-            await _send_reply(send, BUDGET_SPENT_REPLY)
-            return
+            reply = BUDGET_SPENT_REPLY
         except (QueueFullError, LocalBusyError) as e:
-            await _send_reply(send, str(e))
-            return
+            reply = str(e)
         except Exception as e:
             log.error(f"Chat request failed: {e!r}")
-            await _send_reply(send, _friendly_error(e, route.fail_message))
-            return
-        await _send_reply(send, reply, attachment_path)
+            reply = _friendly_error(e, route.fail_message)
+        else:
+            outcome = Turn.Outcome.GAVE_UP if reply == FALLBACK_REPLY else Turn.Outcome.DONE
+        try:
+            await _send_reply(send, reply, attachment_path)
+        finally:
+            await self._record(config, turn, outcome, time.monotonic() - started)
+
+    async def _record(self, config: AIChatSettings, turn: _Turn, outcome: str, seconds: float):
+        """
+        One Turn row for the Overview (2.0.0): what the turn did, never what anyone said. Once an hour
+        at most, the rows older than the days kept go. A failure here is logged and nothing more: the
+        reply has been sent, and the record is only for looking back.
+        """
+        usage = turn.usage
+        try:
+            await Turn.objects.acreate(
+                capability="chat",
+                way_in=turn.way_in,
+                guild_id=turn.guild_id,
+                channel_id=turn.channel_id,
+                author_id=turn.author_id,
+                outcome=outcome,
+                answered_by=(usage.answered_by or "")[:128],
+                failures=[list(f) for f in usage.failed],
+                requests=usage.requests,
+                empty=usage.empty,
+                lookups=list(usage.lookups),
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                seconds=round(seconds, 2),
+            )
+            if time.monotonic() - self._pruned_at > PRUNE_EVERY:
+                self._pruned_at = time.monotonic()
+                days = max(overrides.get(config, "turn_days"), 1)
+                await Turn.objects.filter(created_at__lt=timezone.now() - timedelta(days=days)).adelete()
+        except Exception as e:
+            log.warning(f"Couldn't record the turn: {e!r}")
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
@@ -764,7 +848,10 @@ class AIChat(commands.Cog):
                 pass
             return
 
-        turn = _Turn(message.channel.id, message.author.id, message.author.display_name, text)
+        turn = _Turn(
+            message.channel.id, message.author.id, message.author.display_name, text,
+            way_in="dm" if is_dm else "mention", guild_id=message.guild.id if message.guild else None,
+        )
         try:
             await self._converse(config, route, turn, message.channel.send, message.channel.typing)
         finally:
@@ -825,7 +912,10 @@ class AIChat(commands.Cog):
             await refuse(refusal)
             return
 
-        turn = _Turn(interaction.channel_id, interaction.user.id, interaction.user.display_name, text)
+        turn = _Turn(
+            interaction.channel_id, interaction.user.id, interaction.user.display_name, text,
+            way_in="command", guild_id=interaction.guild_id,
+        )
         try:
             await interaction.response.defer(thinking=True)
             await self._converse(config, route, turn, interaction.followup.send, contextlib.nullcontext)

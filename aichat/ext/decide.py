@@ -108,6 +108,11 @@ _LOOKUPS: dict[str, tuple[str | None, str]] = {
             "through all the collectibles."
         ),
     ),
+    # 2.0.0: the owner's facts marked "When asked". Function calling picks the title.
+    "notes": (
+        "look_up_facts",
+        "How this bot or server works, its rules or its people: something the owner may have written notes on.",
+    ),
     "other": (None, "Anything else, more than one of these at once, or unclear."),
 }
 # The lookups that need a name the model has to read out of the message: function calling.
@@ -280,7 +285,7 @@ def read_plan(answers: dict, allowed: set[str], rows_max: int) -> Plan:
     tool = _LOOKUPS.get(choice, (None, ""))[0]
     if choice == "chat":
         return Plan(tools=False, reason=f"nothing to look up ({said})")
-    if tool is None or tool not in allowed:
+    if tool is None or tool not in allowed or tool == "look_up_facts":
         return Plan(reason=f"function calling for {said}")
     if tool in ("get_my_balance", "list_special_events", "list_bot_commands"):
         return Plan(lookup=tool, reason=said)

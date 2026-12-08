@@ -1,4 +1,5 @@
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import timezone as dt_timezone
 from functools import lru_cache
@@ -39,6 +40,8 @@ class ToolContext:
     # The bot's own slash commands, {"command": "/name", "description": ...}, read from its command
     # tree by the cog (1.9.0). Empty leaves list_bot_commands out.
     commands: list[dict] = field(default_factory=list)
+    # The owner's facts marked "When asked" (2.0.0), {"title": ..., "text": ...}, for look_up_facts.
+    facts: list[dict] = field(default_factory=list)
 
     def rows(self, limit, default: int | None = None, cap: int | None = None) -> int:
         """The model's `limit`, or the default, kept within 1 and the cap. Tolerates 25.0 and "25"."""
@@ -361,6 +364,27 @@ async def list_bot_commands(ctx: ToolContext, search: str | None = None) -> dict
     return {"results": lines, "count": len(rows)}
 
 
+async def look_up_facts(ctx: ToolContext, title: str | None = None) -> dict:
+    """
+    One of the owner's facts marked "When asked" (2.0.0), by its title.
+
+    The titles are in the declaration, so the model knows what there is to look up; the texts cost
+    nothing until one is asked for. A title that matches none, or no title, gets the list of titles.
+    """
+    facts = ctx.facts
+    wanted = " ".join((title or "").lower().split())
+    found = []
+    if wanted:
+        found = [f for f in facts if f["title"].lower() == wanted]
+        found = found or [f for f in facts if wanted in f["title"].lower() or f["title"].lower() in wanted]
+        if not found:
+            words = set(wanted.split())
+            found = [f for f in facts if words & set(f["title"].lower().split())]
+    if found:
+        return {"results": [{"title": f["title"], "text": f["text"]} for f in found]}
+    return {"titles": [f["title"] for f in facts], "note": "Ask again with one of these titles."}
+
+
 async def list_special_events() -> dict:
     """
     Every non-hidden special event, each flagged as currently active or not.
@@ -567,6 +591,26 @@ _DECL_IMAGE = types.FunctionDeclaration(
     },
 )
 
+def _decl_facts(titles: tuple[str, ...], short: bool = False) -> types.FunctionDeclaration:
+    listed = "; ".join(titles)
+    if short:
+        description = f"The owner's notes on: {listed}."
+    else:
+        description = (
+            f"The bot owner's notes about this bot and server, on: {listed}. Look one up by its title when "
+            "it may answer the question, and trust it over your guesses."
+        )
+    return types.FunctionDeclaration(
+        name="look_up_facts",
+        description=description,
+        parameters_json_schema={
+            "type": "object",
+            "properties": {"title": {"type": "string", "enum": list(titles)}},
+            "required": ["title"],
+        },
+    )
+
+
 _CTX_AWARE = {
     "get_my_collection",
     "get_my_instances",
@@ -574,6 +618,7 @@ _CTX_AWARE = {
     "get_ball_image",
     "search_collectibles",
     "list_bot_commands",
+    "look_up_facts",
 }
 _HANDLERS = {
     "list_bot_commands": list_bot_commands,
@@ -584,7 +629,75 @@ _HANDLERS = {
     "get_ball_info": get_ball_info,
     "search_collectibles": search_collectibles,
     "get_ball_image": get_ball_image,
+    "look_up_facts": look_up_facts,
 }
+
+# --- Small-context mode (2.0.0) ---
+#
+# A model with a 4K context pays for every declaration on every round. In this mode each tool is
+# declared with one short line and no notes on its parameters, and only the tools the message seems
+# to want are sent (choose_tools).
+SHORT_DESCRIPTIONS = {
+    "get_my_collection": "The speaker's own collection: totals, and a row per kind. Lower rarity is rarer.",
+    "get_my_instances": "The speaker's own copies, a row each, with their own stats.",
+    "list_bot_commands": "The bot's slash commands. Name them in your reply.",
+    "list_special_events": "Special events. active=true can be caught now.",
+    "get_my_balance": "The speaker's own currency.",
+    "get_ball_info": "One collectible's stats. Lower rarity is rarer.",
+    "search_collectibles": "Collectibles whose name has a fragment, rarest first.",
+    "get_ball_image": "Attach one collectible's artwork to the reply.",
+}
+
+# The words that point at each lookup, as the start of a word ("collect" finds "collection").
+_TOPICS: dict[str, tuple[str, ...]] = {
+    "get_my_collection": ("my", "mine", "collect", "own", "have", "rarest", "commonest", "complet", "how many"),
+    "get_my_instances": ("my", "mine", "cop", "caught", "catch", "best", "worst", "favo", "special", "latest"),
+    "list_bot_commands": ("command", "how do", "how to", "how can", "earn", "trade", "help", "use", "/"),
+    "list_special_events": ("event", "special", "limited", "season"),
+    "get_my_balance": ("balance", "money", "coin", "currenc", "rich", "afford", "cost", "earn"),
+    "get_ball_info": ("stat", "rarity", "rare", "attack", "health", "hp", "abilit", "strong"),
+    "search_collectibles": ("search", "find", "which", "list", "rarest", "name"),
+    "get_ball_image": ("picture", "image", "art", "look like", "show", "pic", "card"),
+}
+
+
+def _topic_words(name: str) -> tuple[str, ...]:
+    """A lookup's words, with the names the owner gave the collectible and the currency."""
+    words = _TOPICS.get(name, ())
+    if name in ("get_my_collection", "get_my_instances", "search_collectibles"):
+        words += (settings.collectible_name, settings.plural_collectible_name)
+    if name == "get_my_balance" and settings.currency_enabled:
+        words += (settings.currency_name, settings.currency_plural)
+    return tuple(w.lower() for w in words if w)
+
+
+def choose_tools(question: str, names: list[str]) -> set[str]:
+    """
+    The lookups in `names` that `question` seems to want: those whose words it has. The owner's facts
+    always, since what they say is the one source of the game's rules. When it names none of the
+    others, all of them: a question in another language, or put in other words, loses nothing.
+    """
+    text = " ".join(question.lower().split())
+    chosen = {name for name in names if name == "look_up_facts"}
+    for name in names:
+        if any(re.search(r"(^|\W)" + re.escape(word), text) for word in _topic_words(name)):
+            chosen.add(name)
+    if not chosen - {"look_up_facts"}:
+        return set(names)
+    return chosen
+
+
+def _shortened(decl: types.FunctionDeclaration) -> types.FunctionDeclaration:
+    """The declaration with its short description and no notes on its parameters."""
+    schema = decl.parameters_json_schema or {"type": "object", "properties": {}}
+    properties = {
+        key: {k: v for k, v in prop.items() if k != "description"} for key, prop in schema.get("properties", {}).items()
+    }
+    return types.FunctionDeclaration(
+        name=decl.name,
+        description=SHORT_DESCRIPTIONS.get(decl.name, decl.description),
+        parameters_json_schema={**schema, "properties": properties},
+    )
 
 
 def build_tools(
@@ -594,6 +707,9 @@ def build_tools(
     rows_default: int = 25,
     rows_max: int = MAX_COLLECTION_ROWS,
     commands: bool = False,
+    fact_titles: tuple[str, ...] = (),
+    small: bool = False,
+    question: str | None = None,
 ) -> tuple[list[types.FunctionDeclaration], set[str]]:
     """
     Build the tool set for a request based on the owner's settings.
@@ -607,7 +723,12 @@ def build_tools(
 
     `rows_default`/`rows_max` go into the list tools' descriptions; pass the same values to the
     ToolContext so what the model is told matches what it gets. `commands` adds the bot's command
-    list, public information, when the caller has it to give (ToolContext.commands).
+    list, public information, when the caller has it to give (ToolContext.commands). `fact_titles`
+    adds look_up_facts, for the owner's facts marked "When asked" (2.0.0).
+
+    `small` (2.0.0, small-context mode): short declarations, and only the ones `question` seems to
+    want (choose_tools). What dispatch allows stays the whole set: a model that calls a lookup it
+    wasn't offered this time still gets its answer.
     """
     decls = [_decl_collection(rows_default, rows_max), _decl_instances(rows_default, rows_max)]
     if commands:
@@ -620,7 +741,13 @@ def build_tools(
         decls += [_DECL_BALL_INFO, _decl_search(rows_default, rows_max)]
     if allow_artwork:
         decls.append(_DECL_IMAGE)
-    return decls, {d.name for d in decls}
+    if fact_titles:
+        decls.append(_decl_facts(tuple(fact_titles), short=small))
+    allowed = {d.name for d in decls}
+    if small:
+        chosen = choose_tools(question or "", [d.name for d in decls])
+        decls = [_shortened(d) for d in decls if d.name in chosen]
+    return decls, allowed
 
 
 async def dispatch(name: str, args: dict, ctx: ToolContext) -> dict:
