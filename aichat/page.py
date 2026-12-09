@@ -24,7 +24,7 @@ from . import checks, overrides, presets
 from .addresses import is_own_server
 from .models import AIChatSettings, DailyUsage, Fact, Provider, Route, Status, Step, Turn
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 TURNS_SHOWN = 50
 
 try:

@@ -78,7 +78,7 @@ Add this to your instance's `config/extra.toml`:
 
 ```toml
 [[ballsdex.packages]]
-location = "git+https://github.com/OLi51/ballsdex-aichat.git@2.0.0"
+location = "git+https://github.com/OLi51/ballsdex-aichat.git@2.1.0"
 path = "aichat"
 enabled = true
 ```

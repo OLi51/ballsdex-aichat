@@ -2,7 +2,7 @@
 # Must match the importable package: the Ballsdex package index builds its install snippet's
 # `path = "..."` from this name. The repository stays ballsdex-aichat.
 name = "aichat"
-version = "2.0.0"
+version = "2.1.0"
 
 description = "A Gemini-powered AI chat companion for Ballsdex — mention or DM the bot to talk, with live access to the player's collection."
 license = "MIT"
