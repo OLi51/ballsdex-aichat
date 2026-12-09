@@ -32,6 +32,29 @@ async def test_a_reply_to_the_ai_is_answered_without_a_ping():
     cog.cog_unload()
 
 
+async def test_a_reply_to_an_ai_message_from_before_a_restart_is_answered():
+    cog = await make_cog()
+    replies("Blue, because it's calm. I like it a lot.")
+    channel = FakeChannel()
+    await say(cog, ALICE, "favourite colour?", channel)
+    replies("Sure")
+    await say(cog, ALICE, "and yours?", channel)
+    cog.cog_unload()
+    old_long, old_short = channel.messages
+
+    restarted = cog_mod.AIChat(cog.bot)  # remembers nothing it sent
+    gemini = replies("Because it's calm.")
+    await say(restarted, ALICE, "why?", channel, mention_bot=False, reply_to=old_long)
+    await say(restarted, ALICE, "really?", channel, mention_bot=False, reply_to=old_short)
+    assert len(gemini.requests) == 2 and await ways_in() == ["mention", "mention", "reply", "reply"]
+
+    # A spawn's line that happens to sit inside an AI reply isn't one, nor is a cut part of one.
+    for text in ("Blue", "Sure!"):
+        await say(restarted, ALICE, "mine!", channel, mention_bot=False, reply_to=sent_message(text))
+    assert len(gemini.requests) == 2
+    restarted.cog_unload()
+
+
 async def test_a_reply_to_the_bots_other_messages_is_not_a_chat():
     # A spawn or a catch message is the bot's too, and people reply to those among themselves.
     cog = await make_cog()

@@ -74,6 +74,12 @@ PRUNE_EVERY = 3600.0
 # 2.0.0, replies: the IDs of this many of aichat's latest messages are remembered, so a reply to one
 # is answered without a ping, and a reply to any other message of the bot's (a spawn, a catch) isn't.
 SENT_KEPT = 5_000
+# 2.0.1: a reply to the bot's message that aichat doesn't remember sending (it has restarted since, or
+# 1.x sent it) still counts when the message's text is in one of the channel's kept AI replies. A text
+# shorter than this must be a whole reply, so a spawn's or a catch's short line never passes for one.
+MATCH_PART_MIN = 20
+# The debug footer, which is sent but not kept.
+_FOOTER_RE = re.compile(r"\n-# [^\n]*\Z")
 # How much of the message being replied to goes with the turn, when it isn't the bot's latest reply.
 QUOTE_CHARS = 300
 
@@ -584,8 +590,25 @@ class AIChat(commands.Cog):
             del self._sent[next(iter(self._sent))]
 
     def _is_ours(self, message) -> bool:
-        """Whether a message is one of aichat's own replies."""
+        """Whether a message is one of aichat's own replies, sent since it started."""
         return message is not None and message.id in self._sent
+
+    async def _was_ours(self, message, channel_id: int, bot_id: int) -> bool:
+        """
+        Whether the bot's message is an AI reply sent before aichat started (a restart, or 1.x): its text
+        is in one of the channel's kept AI replies. Once found, it's remembered like one sent now.
+        """
+        if message is None or getattr(message.author, "id", None) != bot_id:
+            return False
+        text = _FOOTER_RE.sub("", message.content or "").strip()
+        if not text:
+            return False
+        rows = ChatMessage.objects.filter(channel_id=channel_id, role=ChatMessage.Role.ASSISTANT)
+        rows = rows.filter(content__contains=text) if len(text) >= MATCH_PART_MIN else rows.filter(content=text)
+        if not await rows.aexists():
+            return False
+        self._remember_sent(channel_id, [message], latest=False)
+        return True
 
     async def _warm_up(self, lanes: list[Lane]):
         done: set[str] = set()
@@ -1118,7 +1141,7 @@ class AIChat(commands.Cog):
             self.dm_status = DM_RECEIVED
         replied = _replied_to(message)
         mentioned = self.bot.user in message.mentions
-        to_us = self._is_ours(replied)
+        to_us = self._is_ours(replied) or await self._was_ours(replied, message.channel.id, bot_id)
         if not is_dm and not mentioned and not to_us:
             return
 
