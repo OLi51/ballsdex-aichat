@@ -113,6 +113,10 @@ migrations move a 1.x setup onto providers, routes and steps, so the bot answers
   a Custom route with the local step first, and a local model with no key *Local only*;
 - `facts` becomes one fact, sent with every message.
 
+The migrations run with `docker compose up -d`, as Ballsdex's own do. Restarting only the bot's
+container (`docker restart`) doesn't run them, and aichat then fails to load with a missing column
+in the log; `docker compose up -d` puts it right.
+
 Two things change on their own: the bot now answers a reply to one of its messages without a ping,
 and plain DMs work without editing Ballsdex (see [Direct messages](#direct-messages)). Both can be
 switched off on the Conversation tab. Pictures, songs and speech stay off until you turn them on.
@@ -184,7 +188,7 @@ each route's state, and the one **Save** for everything.
 | Conversation | Personality, facts, history, reply length, mentions, replies, DMs, allowed channels. |
 | Lookups | Which lookups the AI may use; lookup planning; small-context mode; rounds and rows. |
 | Limits | The cooldown, the waiting-list door, the daily request limit, back-off, headroom and the daily stop. See [Quota protection](#quota-protection). |
-| Advanced | Every built-in number and text; outside lookups; a debug footer; export and import. See [Advanced](#advanced). |
+| Advanced | Every built-in number and text; messages and touches; outside lookups (GET and POST); a debug footer; export and import. See [Advanced](#advanced). |
 
 A tab with a mistake on it opens by itself after a Save. **A saved key is never shown again**: the
 box shows only its last four characters. Leave it empty to keep the key, type a new one to replace
