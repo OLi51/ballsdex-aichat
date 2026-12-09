@@ -258,6 +258,16 @@ def test_read_plan_arguments(answers, args):
     assert read_plan(answers, ALLOWED, 100).args == args
 
 
+def test_the_planning_threshold_is_the_owners():
+    answers = _answers("chat", confidence=0.9)
+    assert read_plan(answers, ALLOWED, 100).tools is False  # 0.9 clears the default 0.85
+    stricter = read_plan(answers, ALLOWED, 100, 0.95)
+    assert (stricter.tools, stricter.lookup) == (True, None)
+    assert "not sure enough" in stricter.reason
+    # Below 0.5, yes and no would overlap: it is kept at 0.5.
+    assert read_plan(_answers("chat", confidence=0.4), ALLOWED, 100, 0.1).tools is True
+
+
 async def test_a_blocked_input_is_left_to_function_calling(server, lookups):
     server({"promptFeedback": {"blockReason": "safety"}})
     cog = await make_cog(decide_lookups=True)

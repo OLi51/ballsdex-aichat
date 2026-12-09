@@ -538,6 +538,13 @@ class AIChat(commands.Cog):
         self.dm_status = "reconnecting"
         self._dm_task = asyncio.create_task(self._reconnect_for_dms(intents))
 
+    def _decider(self, config: AIChatSettings) -> Decider | None:
+        """Lookup planning for this turn, at the Lookups tab's threshold, or None when it's off."""
+        if not config.decide_lookups:
+            return None
+        self.decider.threshold = config.decide_threshold
+        return self.decider
+
     async def _reconnect_for_dms(self, intents: discord.Intents):
         await asyncio.sleep(DM_RECONNECT_DELAY)
         shards = getattr(self.bot, "shards", None)
@@ -863,7 +870,7 @@ class AIChat(commands.Cog):
                 exhausted_models=self.budget.exhausted_models,
                 on_daily_exhausted=self.budget.mark_exhausted,
                 on_daily_recovered=self.budget.mark_recovered,
-                decider=self.decider if config.decide_lookups else None,
+                decider=self._decider(config),
                 **common,
             )
         limiters = None

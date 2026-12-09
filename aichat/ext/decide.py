@@ -264,23 +264,27 @@ def _choice(answers: dict, key: str) -> tuple[str | None, float]:
     return getattr(answer, "choice", None), float(getattr(answer, "confidence", 0.0) or 0.0)
 
 
-def _yes(answers: dict, key: str) -> bool | None:
+def _yes(answers: dict, key: str, sure: float = CONFIDENT) -> bool | None:
     """True or False when Decision is sure enough either way, None when it isn't."""
     p = getattr(answers.get(key), "noul", None)
     if p is None:
         return None
-    if p >= CONFIDENT:
+    if p >= sure:
         return True
-    if p <= 1 - CONFIDENT:
+    if p <= 1 - sure:
         return False
     return None
 
 
-def read_plan(answers: dict, allowed: set[str], rows_max: int) -> Plan:
-    """Turn Decision's answers into a plan, falling back to function calling on any doubt."""
+def read_plan(answers: dict, allowed: set[str], rows_max: int, sure: float = CONFIDENT) -> Plan:
+    """
+    Turn Decision's answers into a plan, falling back to function calling on any doubt. `sure` is the
+    Lookups tab's planning threshold, kept from 0.5 to 1 so that yes and no never overlap.
+    """
+    sure = min(max(sure, 0.5), 1.0)
     choice, confidence = _choice(answers, "lookup")
     said = f"{choice} at {confidence:.2f}"
-    if choice is None or confidence < CONFIDENT:
+    if choice is None or confidence < sure:
         return Plan(reason=f"not sure enough ({said})")
     tool = _LOOKUPS.get(choice, (None, ""))[0]
     if choice == "chat":
@@ -291,28 +295,28 @@ def read_plan(answers: dict, allowed: set[str], rows_max: int) -> Plan:
         return Plan(lookup=tool, reason=said)
 
     # The collection or the copies: every argument has to be settled, or the model asks itself.
-    named = _yes(answers, "named")
+    named = _yes(answers, "named", sure)
     if named is not False:
         return Plan(reason=f"function calling: {said}, but {'a name' if named else 'maybe a name'} to read")
-    ordered = _yes(answers, "ordered")
+    ordered = _yes(answers, "ordered", sure)
     if ordered is None:
         return Plan(reason=f"function calling: {said}, but unsure whether it asks for an order")
     if ordered:
         order, order_confidence = _choice(answers, f"{choice}_order")
         sort = order if choice == "collection" else _COPIES_ORDER.get(order or "", (None, ""))[0]
-        if sort is None or order_confidence < CONFIDENT:
+        if sort is None or order_confidence < sure:
             return Plan(reason=f"function calling: {said}, but the order is unclear ({order} at {order_confidence:.2f})")
         how = f"{order} at {order_confidence:.2f}"
     else:
         sort, how = _DEFAULT_ORDER[choice], "no order asked"
     args: dict[str, Any] = {"sort_by": sort}
     for flag, arg in (("specials", "specials_only"), ("favorites", "favorites_only")):
-        value = _yes(answers, flag)
+        value = _yes(answers, flag, sure)
         if value is None:
             return Plan(reason=f"function calling: {said}, but unsure about {flag}")
         if value:
             args[arg] = True
-    everything = _yes(answers, "everything")
+    everything = _yes(answers, "everything", sure)
     if everything is None:
         return Plan(reason=f"function calling: {said}, but unsure how many")
     if everything:
@@ -370,6 +374,8 @@ class Decider:
     def __init__(self, budget: DailyBudget):
         self.budget = budget
         self.limiter = RateLimiter(DECISION_RPM, DECISION_TPM)
+        # The Lookups tab's planning threshold, set by the cog each turn.
+        self.threshold = CONFIDENT
         self._aside_until = float("-inf")
         # Why Decision is off until the bot restarts: an error that won't fix itself.
         self.off: str | None = None
@@ -425,7 +431,7 @@ class Decider:
         feedback = getattr(response, "prompt_feedback", None)
         if getattr(feedback, "block_reason", None):
             return Plan(reason=f"Decision blocked the input ({feedback.block_reason})")
-        plan = read_plan(response.answers or {}, allowed, rows_max)
+        plan = read_plan(response.answers or {}, allowed, rows_max, self.threshold)
         return Plan(
             tools=plan.tools, lookup=plan.lookup, args=plan.args, reason=f"{plan.reason}, in {elapsed:.2f} s"
         )
