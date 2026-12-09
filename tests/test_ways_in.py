@@ -153,8 +153,11 @@ async def test_plain_dms_reconnect_each_shard_once_with_the_dm_intent(monkeypatc
     await cog._dm_task
     dm = discord.Intents(dm_messages=True).value
     assert intents.dm_messages and len(log) == 2 and all(value & dm for value in log)
-    assert cog.dm_status == "received"
+    assert cog.dm_status == cog_mod.DM_WAITING  # the intent alone proves nothing
     await say(cog, ALICE, "hi")
+    assert cog.dm_status == cog_mod.DM_WAITING  # a server message isn't a DM
+    await say(cog, ALICE, "hi in a dm", guild=False, mention_bot=False)
+    assert cog.dm_status == cog_mod.DM_RECEIVED
     assert len(log) == 2  # not again
     cog.cog_unload()
 
@@ -187,7 +190,7 @@ async def test_a_bot_that_already_has_the_intent_is_left_alone():
     intents.dm_messages = True
     await cog.cog_load()
     await asyncio.sleep(0)
-    assert cog._dm_task is None and cog.dm_status == "received" and log == []
+    assert cog._dm_task is None and cog.dm_status == cog_mod.DM_WAITING and log == []
     cog.cog_unload()
 
 

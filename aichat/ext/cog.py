@@ -80,6 +80,10 @@ SENT_KEPT = 5_000
 # How much of the message being replied to goes with the turn, when it isn't the bot's latest reply.
 QUOTE_CHARS = 300
 
+# What the Overview says about plain DMs: the intent alone doesn't prove one arrives, the first DM does.
+DM_WAITING = "the intent is on; no DM has arrived yet"
+DM_RECEIVED = "received"
+
 # 2.0.0, plain DMs: how long after loading aichat waits before reconnecting to Discord with the DM
 # messages intent, so the bot's own start (loading packages, syncing commands) is over by then.
 DM_RECONNECT_DELAY = 10.0
@@ -533,7 +537,7 @@ class AIChat(commands.Cog):
         if intents is None:
             return
         if intents.dm_messages:
-            self.dm_status = "received"
+            self.dm_status = DM_WAITING
             return
         self.dm_status = "reconnecting"
         self._dm_task = asyncio.create_task(self._reconnect_for_dms(intents))
@@ -564,8 +568,8 @@ class AIChat(commands.Cog):
             self.dm_status = f"not received: the reconnect failed ({e!r})"
             log.warning(f"Couldn't reconnect for plain DMs; discord.py will reconnect on its own: {e!r}")
             return
-        self.dm_status = "received"
-        log.info("Reconnected: plain DMs now reach the bot")
+        self.dm_status = DM_WAITING
+        log.info("Reconnected with the DM messages intent; the Overview says so once the first DM arrives")
 
     def _remember_sent(self, channel_id: int, messages: list, latest: bool = True):
         """
@@ -1108,6 +1112,8 @@ class AIChat(commands.Cog):
         bot_id = self.bot.user.id
 
         is_dm = message.guild is None
+        if is_dm and self._dm_status != DM_RECEIVED:
+            self.dm_status = DM_RECEIVED
         replied = _replied_to(message)
         mentioned = self.bot.user in message.mentions
         to_us = self._is_ours(replied)
