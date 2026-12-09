@@ -21,12 +21,10 @@ it did.
 """
 
 import logging
-import os
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..addresses import is_own_server
+from ..addresses import is_own_server, resolve_secret  # noqa: F401 (resolve_secret re-exported)
 from ..presets import (
     CHAT,
     CRISSCROSS,
@@ -38,7 +36,8 @@ from ..presets import (
     paced,
     preset_steps,
 )
-from .local import REPLY_SHARE, ROOMY_CONTEXT
+from .. import overrides
+from .local import REPLY_SHARE, ROOMY_CONTEXT, reply_room
 from .profiles import Profile
 
 if TYPE_CHECKING:
@@ -56,29 +55,15 @@ SMALL_CONTEXT = 8_192
 SMALL_REQUEST = SMALL_CONTEXT - SMALL_CONTEXT // REPLY_SHARE
 
 # History sent with a turn, when the settings leave it to the model: a quarter of the largest request
-# (an eighth where Google meters tokens a minute: every tool round re-sends it), at most this much.
-HISTORY_CEILING = 8_000
-HISTORY_FLOOR = 500
+# (an eighth where Google meters tokens a minute: every tool round re-sends it), at most 8,000 tokens
+# to Google and at least 500 to a local model (Advanced: history_percent, history_percent_metered,
+# history_ceiling, history_floor).
 
 # A step with no pace of its own is still given a limiter; this one never makes anyone wait.
 UNPACED_RPM = 10_000
 
-# Whole-turn timeouts for a Google lane: a small model waits for its token window, so it gets longer.
-GOOGLE_JOB_TIMEOUT = (180.0, 300.0)
-
-
-def resolve_secret(value: str) -> str:
-    """A key as stored: the value itself, or env:NAME (an environment variable), or file:/path."""
-    value = (value or "").strip()
-    try:
-        if value.startswith("env:"):
-            return os.environ.get(value[4:].strip(), "").strip()
-        if value.startswith("file:"):
-            return Path(value[5:].strip()).read_text(encoding="utf-8").strip()
-    except OSError as e:
-        log.warning(f"Couldn't read the key from {value[:5]}…: {e}")
-        return ""
-    return value
+# Whole-turn timeouts for a Google lane: a small model waits for its token window, so it gets longer
+# (Advanced: google_turn_seconds, google_turn_seconds_small).
 
 
 @dataclass(frozen=True)
@@ -185,8 +170,9 @@ def _history_tokens(provider: ProviderInfo, max_request: int | None, metered: bo
     if max_request is None:
         return None
     if provider.google:
-        return min(max_request // (8 if metered else 4), HISTORY_CEILING)
-    return max(max_request // 4, HISTORY_FLOOR)
+        percent = overrides.value("history_percent_metered" if metered else "history_percent")
+        return min(int(max_request * percent / 100), overrides.value("history_ceiling"))
+    return max(int(max_request * overrides.value("history_percent") / 100), overrides.value("history_floor"))
 
 
 def lane_profile(provider: ProviderInfo, steps: list["Step"], config: "AIChatSettings") -> Profile:
@@ -220,7 +206,7 @@ def lane_profile(provider: ProviderInfo, steps: list["Step"], config: "AIChatSet
             rates[key] = (step.requests_per_minute or UNPACED_RPM, step.tokens_per_minute or None)
             stops[key] = step.requests_per_day or None
         context = provider.context_tokens
-        cap = context - context // REPLY_SHARE
+        cap = context - reply_room(context)
         request_timeout = provider.timeout
 
     tpms = [tpm for _, tpm in rates.values() if tpm]
@@ -238,10 +224,10 @@ def lane_profile(provider: ProviderInfo, steps: list["Step"], config: "AIChatSet
     rows_max = config.rows_max or (30 if small else 100)
     rows_default = min(config.rows_default or (10 if small else 25), rows_max)
     if provider.google:
-        job_timeout = GOOGLE_JOB_TIMEOUT[small]
+        job_timeout = overrides.value("google_turn_seconds_small" if small else "google_turn_seconds")
     else:
         # Every round may take the whole request timeout; the turn gets that, and a little more.
-        job_timeout = request_timeout * rounds + 30.0
+        job_timeout = request_timeout * rounds + overrides.value("local_turn_extra_seconds")
     return Profile(
         key=provider.name,
         models=tuple(keys),

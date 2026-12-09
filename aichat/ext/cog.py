@@ -7,7 +7,8 @@ import math
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
+from datetime import timezone as dt_timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable
 
@@ -38,7 +39,7 @@ from .quota import BudgetExhaustedError, ChainExhaustedError, DailyBudget, UserC
 from .routing import ChatRoute, Lane, ProviderInfo, load_chat_route, order_lanes
 from .tokens import TokenEstimator, content_tokens
 from .. import overrides
-from ..models import AIChatSettings, ChatMessage, Fact, Route, Turn
+from ..models import AIChatSettings, ChatMessage, Fact, Route, Status, Turn
 
 if TYPE_CHECKING:
     from ballsdex.core.bot import BallsDexBot
@@ -82,6 +83,9 @@ QUOTE_CHARS = 300
 # 2.0.0, plain DMs: how long after loading aichat waits before reconnecting to Discord with the DM
 # messages intent, so the bot's own start (loading packages, syncing commands) is over by then.
 DM_RECONNECT_DELAY = 10.0
+
+# How long after loading the bot checks whether /chat is synced, so Ballsdex's own sync is done.
+STATUS_DELAY = 30.0
 
 _MENTION_RE = re.compile(r"<(@[!&]?|#)(\d{15,21})>")
 
@@ -246,61 +250,37 @@ def _build_system_prompt(personality: str, speaker: str | None = None, facts: st
     collectible = settings.collectible_name
     collectibles = settings.plural_collectible_name
     about = (settings.about_description or "").strip()
-
-    parts = [
-        f'You are the companion AI built into the Discord bot named "{bot_name}". '
-        f"In this bot, players collect and trade {collectibles} (singular: {collectible}).",
-    ]
-
-    if about and about != STOCK_ABOUT_DEFAULT and "countryball" not in about.lower():
-        parts.append(f"Here is how the bot describes itself: {about}")
-
-    parts.append(
-        f"Stay in character as part of this specific bot. When people ask what you are, you are "
-        f"{bot_name}'s companion, not a generic assistant."
-    )
-
-    parts.append(
-        "Talk like a normal, friendly person. Don't constantly announce that you're an AI, a bot, "
-        f"or a {collectible} collector, and never hide behind that identity to dodge ordinary "
-        'requests (avoid lines like "I\'m just a Discord collector bot, I can\'t do that"). If you '
-        "genuinely can't help with something, say so briefly and naturally without exaggerating your "
-        "limitations. Keep replies concise and in character."
-    )
-
-    parts.append("Join in with games and off-topic chat; don't steer every talk back to the game.")
-
     # The currency only when the game has one, as with the balance lookup (tools.build_tools).
     things = collectibles
     if settings.currency_enabled:
         things += f" or {settings.currency_plural or 'currency'}"
-    sources = "the owner's facts below and your lookups" if facts.strip() else "your lookups"
-    parts.append(
-        f"Never make up how {bot_name} works (how to get {things}, commands, events, rules). "
-        f"Go by {sources}; if they don't say, say you're not sure. When a lookup would help, use it "
-        "now instead of saying you will."
+    values = dict(
+        bot_name=bot_name,
+        collectible=collectible,
+        collectibles=collectibles,
+        about=about,
+        things=things,
+        sources="the owner's facts below and your lookups" if facts.strip() else "your lookups",
+        # The personality field has a model-level default, but guard against it being blanked out.
+        personality=personality.strip() or "Be warm, brief, and friendly.",
+        facts=facts.strip(),
+        speaker=speaker or "",
     )
+    # The blocks that have nothing to say this turn.
+    skip = set()
+    if not about or about == STOCK_ABOUT_DEFAULT or "countryball" in about.lower():
+        skip.add("about")
+    if not facts.strip():
+        skip.add("facts")
+    if not speaker:
+        skip.add("this_turn")
 
-    # The personality field has a model-level default, but guard against it being blanked out.
-    parts.append(
-        "--- Your personality and behavior (set by the bot owner) ---\n"
-        + (personality.strip() or "Be warm, brief, and friendly.")
-    )
-
-    if facts.strip():
-        parts.append(
-            "--- Facts about this bot and server (set by the bot owner; trust these over your guesses) "
-            "---\n" + facts.strip()
-        )
-
-    if speaker:
-        parts.append(
-            f"--- This turn ---\nYou are replying to {speaker}, who sent the latest message. Earlier "
-            "messages may be from other people; each one starts with its author's name. Tools about "
-            f'"my" collection, copies or balance return {speaker}\'s own data, so never present what '
-            f"was said about someone else's collection as {speaker}'s — look it up instead."
-        )
-
+    # Each block's text and their order can be changed in Advanced (overrides.PROMPT_BLOCKS).
+    parts = []
+    for name in overrides.prompt_order():
+        text = overrides.value(f"prompt.{name}")
+        if name not in skip and text.strip():
+            parts.append(overrides.fill(text, **values))
     return "\n\n".join(parts)
 
 
@@ -441,9 +421,60 @@ class AIChat(commands.Cog):
         self._last_sent: dict[int, int] = {}
         # Plain DMs: the one reconnect that adds the DM messages intent, and how that went.
         self._dm_task: asyncio.Task | None = None
-        self.dm_status = "not needed"
+        self._dm_status = "not needed"
+        # What the admin panel's Overview can't see for itself (models.Status): the ways in, as they
+        # work right now, and the models set aside, as last written.
+        self._discord = {"chat_command": "not checked yet", "dm": self._dm_status}
+        self._held_back: dict[str, str] = {}
+        self._status_tasks: set[asyncio.Task] = set()
         # Generated media: guards, lines, and the jobs being made.
         self.media = MediaDesk()
+
+    @property
+    def dm_status(self) -> str:
+        return self._dm_status
+
+    @dm_status.setter
+    def dm_status(self, text: str):
+        if text != self._dm_status:
+            self._dm_status = self._discord["dm"] = text
+            self._post_status("discord", dict(self._discord))
+
+    def _post_status(self, name: str, value: dict):
+        task = asyncio.create_task(self._save_status(name, value))
+        self._status_tasks.add(task)
+        task.add_done_callback(self._status_tasks.discard)
+
+    @staticmethod
+    async def _save_status(name: str, value: dict):
+        try:
+            await Status.objects.aupdate_or_create(name=name, defaults={"value": value})
+        except Exception as e:
+            log.warning(f"Couldn't save the {name} status for the admin panel: {e!r}")
+
+    async def _check_discord(self):
+        """Whether /chat is among the bot's synced commands, for the Overview."""
+        await asyncio.sleep(STATUS_DELAY)
+        tree = getattr(self.bot, "tree", None)
+        state = "unknown"
+        if tree is not None:
+            try:
+                names = {command.name for command in await tree.fetch_commands()}
+                state = "synced" if "chat" in names else "not synced"
+            except Exception as e:
+                state = f"unknown ({type(e).__name__})"
+        self._discord["chat_command"] = state
+        await self._save_status("discord", dict(self._discord))
+
+    def _held_back_now(self) -> dict[str, str]:
+        """The models set aside or held back after a 429, with until when (UTC, ISO)."""
+        now, wall = time.monotonic(), time.time()
+        found: dict[str, str] = {}
+        for limiters in [queue.limiters for queue in self._queues.values()] + list(self._local_limiters.values()):
+            for model, until in limiters.held_back().items():
+                when = datetime.fromtimestamp(wall + until - now, tz=dt_timezone.utc)
+                found[model] = when.isoformat(timespec="seconds")
+        return found
 
     def queue(self, name: str) -> GeminiQueue:
         queue = self._queues.get(name)
@@ -468,8 +499,11 @@ class AIChat(commands.Cog):
         # than by the first message after a restart. Not a hosted gateway: there every request
         # counts, and there is nothing to load.
         config = await AIChatSettings.objects.afirst()
+        overrides.use(config)
         if not config or not config.enabled:
             return
+        self._post_status("discord", dict(self._discord))
+        self._status_tasks.add(asyncio.create_task(self._check_discord()))
         self._want_dm_intent(config)
         route = await load_chat_route(config)
         if route is None:
@@ -481,7 +515,7 @@ class AIChat(commands.Cog):
     def cog_unload(self):
         for queue in self._queues.values():
             queue.stop()
-        for task in (self._warm_task, self._dm_task, *self.media.tasks):
+        for task in (self._warm_task, self._dm_task, *self.media.tasks, *self._status_tasks):
             if task is not None:
                 task.cancel()
 
@@ -635,6 +669,7 @@ class AIChat(commands.Cog):
     async def _get_settings(self) -> tuple[AIChatSettings, ChatRoute] | None:
         """The settings and the chat route, or None when chat is off or has no step to answer with."""
         config = await AIChatSettings.objects.afirst()
+        overrides.use(config)
         if not config or not config.enabled:
             return None
         self._turns += 1
@@ -904,6 +939,10 @@ class AIChat(commands.Cog):
             reply = _friendly_error(e, route.fail_message)
         else:
             outcome = Turn.Outcome.GAVE_UP if reply == FALLBACK_REPLY else Turn.Outcome.DONE
+        if turn.channel_id in overrides.channel_ids(overrides.get(config, "debug_footer_channels")):
+            # Advanced's debug footer: who answered, and how long the turn took.
+            who = turn.usage.answered_by or outcome
+            reply = f"{reply}\n-# {who} · {time.monotonic() - started:.1f} s"
         try:
             self._remember_sent(turn.channel_id, await _send_reply(send, reply, attachment_path))
             sent = True
@@ -1038,6 +1077,10 @@ class AIChat(commands.Cog):
         """
         try:
             await Turn.objects.acreate(**fields)
+            held_back = self._held_back_now()
+            if held_back != self._held_back:
+                self._held_back = held_back
+                await self._save_status("aside", held_back)
             if time.monotonic() - self._pruned_at > PRUNE_EVERY:
                 self._pruned_at = time.monotonic()
                 days = max(overrides.get(config, "turn_days"), 1)

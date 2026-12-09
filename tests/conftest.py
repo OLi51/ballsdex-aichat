@@ -32,6 +32,33 @@ call_command("migrate", run_syncdb=True, verbosity=0)
 ASYNC_TEST_TIMEOUT = 20
 
 
+@pytest.fixture
+def servers():
+    made = []
+
+    def start(script):
+        from fakes import MediaServer
+
+        server = MediaServer(script)
+        made.append(server)
+        return server
+
+    yield start
+    for server in made:
+        server.close()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_overrides():
+    # overrides.use() keeps the latest settings row for code with none to hand; one test's row must
+    # not carry into the next.
+    from aichat import overrides
+
+    overrides.use(None)
+    yield
+    overrides.use(None)
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_pyfunc_call(pyfuncitem):
     if inspect.iscoroutinefunction(pyfuncitem.obj):

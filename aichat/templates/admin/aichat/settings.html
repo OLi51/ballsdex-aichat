@@ -1,0 +1,575 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+
+{% block title %}AI chat | {{ site_title|default:"Django site admin" }}{% endblock %}
+
+{% block extrastyle %}{{ block.super }}
+<style>
+#aichat { max-width: 1200px; }
+#aichat [hidden] { display: none !important; }
+#aichat .aichat-tabs { display: flex; flex-wrap: wrap; gap: 2px; border-bottom: 1px solid var(--hairline-color); margin: 0 0 12px; }
+#aichat .aichat-tabs button { background: none; border: 1px solid transparent; border-bottom: none; padding: 8px 14px;
+  cursor: pointer; color: var(--link-fg); border-radius: 4px 4px 0 0; font-size: 14px; }
+#aichat .aichat-tabs button.active { border-color: var(--hairline-color); background: var(--body-bg); color: var(--body-fg);
+  font-weight: 600; margin-bottom: -1px; }
+#aichat .aichat-bar { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px;
+  padding: 8px 12px; background: var(--darkened-bg); border: 1px solid var(--hairline-color); border-radius: 4px; margin-bottom: 12px; }
+#aichat .aichat-bar .aichat-status { flex: 1; color: var(--body-quiet-color); }
+#aichat .aichat-row { display: grid; grid-template-columns: 260px 1fr; gap: 4px 14px; padding: 7px 0;
+  border-bottom: 1px solid var(--hairline-color); }
+#aichat .aichat-row .aichat-label label { font-weight: 600; color: var(--body-fg); }
+#aichat .aichat-error { background: var(--message-error-bg); }
+#aichat .help { color: var(--body-quiet-color); font-size: 12px; margin-top: 3px; }
+#aichat .aichat-card { border: 1px solid var(--hairline-color); border-radius: 4px; padding: 10px 14px; margin: 0 0 14px; }
+#aichat .aichat-card h3 { margin: 4px 0 8px; font-size: 15px; }
+#aichat h2 { margin: 6px 0 10px; }
+#aichat table { width: 100%; margin-bottom: 14px; }
+#aichat td, #aichat th { vertical-align: top; }
+#aichat .aichat-badge { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 9px;
+  background: var(--message-warning-bg); color: var(--body-fg); margin-left: 4px; }
+#aichat .aichat-on { background: var(--message-success-bg); }
+#aichat .aichat-off { background: var(--darkened-bg); }
+#aichat .aichat-failing { background: var(--message-error-bg); }
+#aichat .aichat-result { margin: 6px 0; padding: 6px 10px; border-left: 3px solid var(--hairline-color); }
+#aichat .aichat-result.ok { border-color: #3a9a4a; }
+#aichat .aichat-result.bad { border-color: #c0392b; }
+#aichat .aichat-steps input[type=text] { width: 100%; min-width: 180px; box-sizing: border-box; }
+#aichat .aichat-steps select { max-width: 150px; }
+#aichat .aichat-step-settings td { background: var(--darkened-bg); }
+#aichat .aichat-tier { display: block; font-size: 11px; color: var(--body-quiet-color); }
+#aichat details { border: 1px solid var(--hairline-color); border-radius: 4px; padding: 6px 12px; margin-bottom: 8px; }
+#aichat details summary { cursor: pointer; font-weight: 600; }
+#aichat .aichat-found li { margin: 4px 0; }
+#aichat textarea { font-family: var(--font-family-monospace); font-size: 12px; }
+#aichat .aichat-small { font-size: 12px; }
+</style>
+{% endblock %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">{% translate 'Home' %}</a> › AI chat
+</div>
+{% endblock %}
+
+{% block content %}
+<div id="aichat" data-setup="{% if setup %}1{% else %}0{% endif %}">
+{{ data|json_script:"aichat-data" }}
+{{ urls|json_script:"aichat-urls" }}
+
+<div class="aichat-tabs" role="tablist">
+  <button type="button" data-tab="setup"{% if not setup %} hidden{% endif %}>Setup</button>
+  <button type="button" data-tab="overview"{% if setup %} hidden{% endif %}>Overview</button>
+  <button type="button" data-tab="providers"{% if setup %} hidden{% endif %}>Providers</button>
+  <button type="button" data-tab="routing"{% if setup %} hidden{% endif %}>Routing</button>
+  <button type="button" data-tab="conversation"{% if setup %} hidden{% endif %}>Conversation</button>
+  <button type="button" data-tab="lookups"{% if setup %} hidden{% endif %}>Lookups</button>
+  <button type="button" data-tab="limits"{% if setup %} hidden{% endif %}>Limits</button>
+  <button type="button" data-tab="advanced"{% if setup %} hidden{% endif %}>Advanced</button>
+</div>
+
+<div class="aichat-bar">
+  <label>{{ page.settings.enabled }} <strong>aichat is on</strong></label>
+  <span class="aichat-status">{% for row in overview.routes %}{{ row.route }}: {{ row.state }}{% if not forloop.last %} · {% endif %}{% endfor %}</span>
+  <span class="aichat-small">aichat {{ version }}</span>
+  {% if can_change %}<input type="submit" form="aichat-main" class="default" value="Save">{% endif %}
+</div>
+
+{# ---------------- Setup ---------------- #}
+<section data-tab="setup" hidden>
+  <h2>Set up aichat</h2>
+  <p>Pick one way to answer chat; the others can be added later on Providers.
+    {% if setup %}<a href="?tabs=all">Already set up? Show every tab.</a>{% endif %}</p>
+  <div class="aichat-card">
+    <h3>Google AI Studio (free tier)</h3>
+    <form method="post" action="{{ setup_google }}">{% csrf_token %}
+      <input type="password" name="key" size="56" autocomplete="new-password"
+             placeholder="A key from aistudio.google.com/apikey, or env:GEMINI_API_KEY">
+      <button type="submit" class="button"{% if not can_change %} disabled{% endif %}>Check</button>
+    </form>
+    <div class="help">The key is kept only if it works. Check lists the models it reaches.</div>
+  </div>
+  <div class="aichat-card">
+    <h3>A server of your own (Ollama, LM Studio, llama.cpp, vLLM)</h3>
+    <form method="post" action="{{ setup_local }}">{% csrf_token %}
+      <input type="text" name="address" size="40" value="host.docker.internal:11434">
+      <button type="submit" class="button"{% if not can_change %} disabled{% endif %}>Find models</button>
+    </form>
+    <div class="help">From the bot's Docker containers this machine is host.docker.internal. On Ollama, pull a model
+      first (ollama pull gemma4:e4b) and set OLLAMA_CONTEXT_LENGTH=8192 on the server.</div>
+  </div>
+  <div class="aichat-card">
+    <h3>Starting preset</h3>
+    {% for value, label in chat_presets %}
+      <button type="button" class="button aichat-post" data-capability="chat" data-preset="{{ value }}"
+              {% if not can_change %}disabled{% endif %}>{{ label }}</button>
+    {% endfor %}
+    <div class="help">Fills the Chat route's steps from the providers above. Then switch aichat on at the top and
+      Save.</div>
+  </div>
+  <div class="aichat-card aichat-find-box">
+    <h3>Pictures, songs and speech on this machine</h3>
+    <input type="text" class="aichat-find-address" size="40" placeholder="Another address (optional)">
+    <button type="button" class="button aichat-find"{% if not can_change %} disabled{% endif %}>Find</button>
+    <div class="help">Looks for ComfyUI (8188), Kokoro (8880) and LocalAI (8080). Nothing is downloaded or
+      installed: Find only offers what is already running.</div>
+    <div class="aichat-found"></div>
+  </div>
+</section>
+
+{# ---------------- Overview ---------------- #}
+<section data-tab="overview" hidden>
+  <h2>Routes</h2>
+  <table>
+    <thead><tr><th>Route</th><th>State</th><th>Why</th><th>Steps on</th></tr></thead>
+    <tbody>
+    {% for row in overview.routes %}
+      <tr><td>{{ row.route }}</td><td><span class="aichat-badge aichat-{{ row.state }}">{{ row.state }}</span></td>
+        <td>{{ row.why }}</td><td>{{ row.steps }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>Providers</h2>
+  <table>
+    <thead><tr><th>Provider</th><th>Last check</th><th>Loaded now</th><th>Last answer</th><th>Last error</th>
+      <th>Set aside</th></tr></thead>
+    <tbody>
+    {% for row in overview.providers %}
+      <tr>
+        <td><strong>{{ row.provider.name }}</strong><br><span class="aichat-small">{{ row.provider.get_kind_display }}</span></td>
+        <td>{% if row.result %}<span class="aichat-badge {% if row.result.ok %}aichat-on{% else %}aichat-failing{% endif %}">{% if row.result.ok %}works{% else %}failed{% endif %}</span>
+            {{ row.result.summary }}<br><span class="aichat-small">{{ row.provider.checked_at|date:"Y-m-d H:i" }}</span>
+            {% for note in row.result.notes %}<div class="help">{{ note }}</div>{% endfor %}
+          {% else %}<span class="help">Not checked yet (Providers tab).</span>{% endif %}</td>
+        <td>{% if row.own %}<span data-live="{{ row.provider.name }}" class="aichat-small">…</span>{% else %}—{% endif %}</td>
+        <td>{% if row.last_answer %}{{ row.last_answer.created_at|date:"Y-m-d H:i" }}<br>
+            <span class="aichat-small">{{ row.last_answer.answered_by }}</span>{% else %}—{% endif %}</td>
+        <td>{% if row.last_error %}{{ row.last_error.0.created_at|date:"Y-m-d H:i" }}<br>
+            <span class="aichat-small">{{ row.last_error.1 }}: {{ row.last_error.2 }}</span>{% else %}—{% endif %}</td>
+        <td>{% for model, until in row.aside %}<div class="aichat-small">{{ model }} until {{ until }}</div>{% empty %}—{% endfor %}</td>
+      </tr>
+    {% empty %}
+      <tr><td colspan="6">No providers yet.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>Ways in</h2>
+  <table>
+    <tbody>
+    {% for name, state in overview.ways.items %}<tr><th style="width:200px">{{ name }}</th><td>{{ state }}</td></tr>{% endfor %}
+    </tbody>
+  </table>
+  {% if overview.ways_at %}<div class="help">As the bot reported at {{ overview.ways_at|date:"Y-m-d H:i" }}.</div>{% endif %}
+
+  <h2>Today's usage</h2>
+  <table>
+    <thead><tr><th>Step</th><th>Requests</th><th>Input tokens</th><th>Output tokens</th><th></th></tr></thead>
+    <tbody>
+    {% for row, limit in overview.usage %}
+      <tr><td>{{ row.model }}</td><td>{{ row.requests }}{% if limit %} of {{ limit }}{% endif %}</td>
+        <td>{{ row.input_tokens }}</td><td>{{ row.output_tokens }}</td>
+        <td>{% if row.exhausted %}<span class="aichat-badge aichat-failing">spent for today</span>{% endif %}</td></tr>
+    {% empty %}
+      <tr><td colspan="5">Nothing yet today (days start at midnight US Pacific, as Google's do).</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>Last turns</h2>
+  <table class="aichat-small">
+    <thead><tr><th>When</th><th>Route</th><th>Way in</th><th>Channel</th><th>Outcome</th><th>Answered by</th>
+      <th>Failed</th><th>Requests</th><th>Lookups</th><th>Tokens in / out</th><th>Seconds</th></tr></thead>
+    <tbody>
+    {% for turn in overview.turns %}
+      <tr>
+        <td>{{ turn.created_at|date:"m-d H:i:s" }}</td><td>{{ turn.capability }}</td><td>{{ turn.way_in }}</td>
+        <td>{{ turn.channel_id|default:"" }}</td>
+        <td><span class="aichat-badge {% if turn.outcome == 'done' %}aichat-on{% else %}aichat-failing{% endif %}">{{ turn.get_outcome_display }}</span></td>
+        <td>{{ turn.answered_by }}{% for m in turn.media %}<div>{{ m.file }}</div>{% endfor %}</td>
+        <td>{% for f in turn.failures %}{{ f.0 }} {{ f.1 }}{% if not forloop.last %}, {% endif %}{% endfor %}</td>
+        <td>{{ turn.requests }}{% if turn.empty %} ({{ turn.empty }} empty){% endif %}</td>
+        <td>{{ turn.lookups|join:", " }}</td>
+        <td>{{ turn.input_tokens }} / {{ turn.output_tokens }}</td><td>{{ turn.seconds|floatformat:1 }}</td>
+      </tr>
+    {% empty %}
+      <tr><td colspan="11">No turns recorded yet.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<form id="aichat-main" method="post" novalidate>
+{% csrf_token %}
+<input type="hidden" name="tab" id="aichat-tab" value="">
+{{ page.settings.non_field_errors }}
+
+{# ---------------- Providers ---------------- #}
+<section data-tab="providers" hidden>
+  <h2>Providers</h2>
+  <p class="help">The endpoints aichat talks to. Routing picks which answers what.</p>
+  {{ page.providers.management_form }}
+  {{ page.providers.non_form_errors }}
+  {% for form in page.providers %}
+    <div class="aichat-card aichat-provider" data-pk="{{ form.instance.pk|default:'' }}">
+      <h3>{% if form.instance.pk %}{{ form.instance.name }}{% else %}Add a provider{% endif %}</h3>
+      {% for hidden in form.hidden_fields %}{{ hidden }}{% endfor %}
+      {{ form.non_field_errors }}
+      {% for box, kinds in form.rows %}{% include "admin/aichat/field.html" %}{% endfor %}
+      {% if form.has_key %}{% include "admin/aichat/field.html" with box=form.remove_key kinds="" only %}{% endif %}
+      {% if form.instance.pk %}
+        {% include "admin/aichat/field.html" with box=form.DELETE kinds="" only %}
+        <p>
+          <button type="button" class="button aichat-check" data-pk="{{ form.instance.pk }}"{% if not can_change %} disabled{% endif %}>Check</button>
+          {% if form.instance.kind == "openai" %}
+            <select class="aichat-context-model">
+              {% for model in form.result.models %}<option>{{ model }}</option>{% endfor %}
+            </select>
+            <button type="button" class="button aichat-context" data-pk="{{ form.instance.pk }}"{% if not can_change %} disabled{% endif %}>Test the context</button>
+          {% endif %}
+        </p>
+        <div class="aichat-result{% if form.result %}{% if form.result.ok %} ok{% else %} bad{% endif %}{% endif %}">
+          {% if form.result %}{{ form.result.summary }} <span class="aichat-small">({{ form.instance.checked_at|date:"Y-m-d H:i" }})</span>
+            {% for note in form.result.notes %}<div class="help">{{ note }}</div>{% endfor %}
+          {% else %}<span class="help">Not checked yet. Save first, then Check.</span>{% endif %}
+        </div>
+      {% endif %}
+    </div>
+  {% endfor %}
+</section>
+
+{# ---------------- Routing ---------------- #}
+<section data-tab="routing" hidden>
+  <h2>Routing</h2>
+  <p class="help">One route per capability: its steps in order, a pattern for picking among them, and what to do
+    when they all fail. Pictures, songs and speech are asked for in chat; the chat model gets a tool for each route
+    that is on.</p>
+  {% for panel in page.routes %}
+    <details class="aichat-route" data-capability="{{ panel.route.capability }}"{% if panel.route.capability == "chat" or panel.form.errors or panel.steps.total_error_count %} open{% endif %}>
+      <summary>{{ panel.route }}{% if panel.route.capability == "chat" %} <span class="aichat-small">(on when aichat is on)</span>{% elif panel.route.enabled %} <span class="aichat-badge aichat-on">on</span>{% else %} <span class="aichat-badge aichat-off">off</span>{% endif %}</summary>
+      {{ panel.form.non_field_errors }}
+      {% for box in panel.form %}{% include "admin/aichat/field.html" with box=box kinds="" only %}{% endfor %}
+      <p>
+        <button type="button" class="button aichat-post" data-capability="{{ panel.route.capability }}"
+                data-confirm="Replace this route's steps with its preset's?"{% if not can_change %} disabled{% endif %}>Reset to preset</button>
+        {% if panel.route.capability != "chat" %}
+          <span class="aichat-find-box">
+            <button type="button" class="button aichat-find"{% if not can_change %} disabled{% endif %}>Find on this machine</button>
+            <span class="aichat-found"></span>
+          </span>
+        {% endif %}
+      </p>
+      <h4>Steps</h4>
+      {{ panel.steps.management_form }}
+      {{ panel.steps.non_form_errors }}
+      <table class="aichat-steps">
+        <thead><tr><th>#</th><th>On</th><th>Provider</th><th>Model</th><th>RPM</th><th>Input TPM</th><th>RPD</th>
+          <th>Delete</th><th></th></tr></thead>
+        {% for form in panel.steps %}
+          <tbody class="aichat-step">
+            <tr>
+              <td>{% for hidden in form.hidden_fields %}{{ hidden }}{% endfor %}{{ form.position }}</td>
+              <td>{{ form.enabled }}</td>
+              <td>{{ form.provider }}</td>
+              <td>{{ form.model }}<span class="aichat-tier"></span></td>
+              <td>{{ form.requests_per_minute }}</td>
+              <td>{{ form.tokens_per_minute }}</td>
+              <td>{{ form.requests_per_day }}</td>
+              <td>{% if form.instance.pk %}{{ form.DELETE }}{% endif %}</td>
+              <td><button type="button" class="button aichat-more">Settings</button></td>
+            </tr>
+            {% if form.errors %}<tr><td colspan="9">{{ form.non_field_errors }}{% for box in form %}{% if box.errors %}<div class="aichat-error">{{ box.label }}: {{ box.errors }}</div>{% endif %}{% endfor %}</td></tr>{% endif %}
+            <tr class="aichat-step-settings"{% if not form.errors %} hidden{% endif %}>
+              <td colspan="9">{% for box in form.settings_boxes %}{% include "admin/aichat/field.html" with box=box kinds="" only %}{% endfor %}</td>
+            </tr>
+          </tbody>
+        {% endfor %}
+      </table>
+      <div class="help">The empty row adds a step; Save, and another empty row appears. Google's free-tier numbers
+        show under a Google model; aichat keeps the Limits tab's headroom below them.</div>
+    </details>
+  {% endfor %}
+</section>
+
+{# ---------------- Conversation ---------------- #}
+<section data-tab="conversation" hidden>
+  <h2>Conversation</h2>
+  {% for box in page.settings.conversation %}{% include "admin/aichat/field.html" with box=box kinds="" only %}{% endfor %}
+  <h3>Facts</h3>
+  <p class="help">Things about this bot or server the AI should know. Always: sent with every message. When asked: a
+    lookup the AI runs when a message needs it, which keeps requests small.</p>
+  {{ page.facts.management_form }}
+  {{ page.facts.non_form_errors }}
+  <table class="aichat-facts">
+    <thead><tr><th>#</th><th>Title</th><th>Text</th><th>When sent</th><th>Delete</th></tr></thead>
+    <tbody>
+    {% for form in page.facts %}
+      <tr class="aichat-fact">
+        <td>{% for hidden in form.hidden_fields %}{{ hidden }}{% endfor %}{{ form.position }}</td>
+        <td>{{ form.title }}{{ form.title.errors }}</td>
+        <td>{{ form.text }}{{ form.text.errors }}</td>
+        <td>{{ form.mode }}</td>
+        <td>{% if form.instance.pk %}{{ form.DELETE }}{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <div class="help" id="aichat-facts-cost"></div>
+</section>
+
+{# ---------------- Lookups ---------------- #}
+<section data-tab="lookups" hidden>
+  <h2>Lookups</h2>
+  <p class="help">Every lookup only reads: aichat never gives, trades or changes game data, which is what makes it safe
+    to leave on. A player's own collection and balance are always looked up. Facts marked When asked: {{ asked_facts }}
+    (Conversation tab).</p>
+  {% for box in page.settings.lookups %}{% include "admin/aichat/field.html" with box=box kinds="" only %}{% endfor %}
+</section>
+
+{# ---------------- Limits ---------------- #}
+<section data-tab="limits" hidden>
+  <h2>Limits</h2>
+  <p class="help">For the whole bot. Each step's own limits are on Routing; Daily usage shows what has been spent.</p>
+  {% for box in page.settings.limits %}{% include "admin/aichat/field.html" with box=box kinds="" only %}{% endfor %}
+</section>
+
+{# ---------------- Advanced ---------------- #}
+<section data-tab="advanced" hidden>
+  <h2>Advanced</h2>
+  <p class="help">Every built-in number and text, to fiddle with. Each shows its value now; Reset puts back the
+    default, and a changed item is marked. Changes count from the bot's next turn. A value that can't be used falls
+    back to its default, with a warning in the bot's log.</p>
+  {% for group, items, changed in page.advanced.groups %}
+    <details{% if changed %} open{% endif %}>
+      <summary>{{ group }}{% if changed %} <span class="aichat-badge">{{ changed }} changed</span>{% endif %}</summary>
+      {% if group == "Outside lookups" %}<p class="help">GET only for now: owner-defined endpoints the AI may read,
+        as a JSON list of {"name", "description", "url", "params", "timeout", "keep", "on"}. The host is fixed; only
+        the declared parameters are filled in, after it.</p>{% endif %}
+      {% for item in items %}
+        <div class="aichat-row{% if item.box.errors %} aichat-error{% endif %}">
+          <div class="aichat-label">{{ item.box.label_tag }}{% if item.changed %} <span class="aichat-badge">changed</span>{% endif %}
+            <div><button type="button" class="button aichat-reset" data-for="{{ item.box.id_for_label }}">Reset</button></div></div>
+          <div>{{ item.box }}{% if item.knob.help %}<div class="help">{{ item.knob.help }}</div>{% endif %}{{ item.box.errors }}</div>
+        </div>
+      {% endfor %}
+    </details>
+  {% endfor %}
+</section>
+</form>
+
+<section data-tab="advanced" hidden>
+  <div class="aichat-card">
+    <h3>Export or import</h3>
+    <p><a class="button" href="{{ export_url }}">Export as JSON</a>
+      <span class="help">Every setting, provider, route and fact. Keys are left out.</span></p>
+    <form method="post" action="{{ import_url }}" enctype="multipart/form-data">{% csrf_token %}
+      <input type="file" name="file" accept="application/json,.json">
+      <button type="submit" class="button"{% if not can_change %} disabled{% endif %}
+              onclick="return confirm('Replace the settings, routes and facts with the file\'s?')">Import</button>
+      <div class="help">Providers are matched by name and keep their keys; routes get the file's steps; facts are
+        replaced. If anything in the file can't be used, nothing changes.</div>
+    </form>
+  </div>
+</section>
+</div>
+
+<script>
+(() => {
+  const root = document.getElementById("aichat");
+  const data = JSON.parse(document.getElementById("aichat-data").textContent);
+  const urls = JSON.parse(document.getElementById("aichat-urls").textContent);
+  const main = document.getElementById("aichat-main");
+  const csrf = main.querySelector("[name=csrfmiddlewaretoken]").value;
+  const tabs = [...root.querySelectorAll(".aichat-tabs button")];
+  let dirty = false;
+  main.addEventListener("input", () => { dirty = true; });
+  main.addEventListener("submit", () => { dirty = false; });
+
+  // ---- tabs, remembered in the address ----
+  function show(name) {
+    const open = tabs.filter(b => !b.hidden).map(b => b.dataset.tab);
+    if (!open.includes(name)) name = open[0];
+    tabs.forEach(b => b.classList.toggle("active", b.dataset.tab === name));
+    root.querySelectorAll("section[data-tab]").forEach(s => { s.hidden = s.dataset.tab !== name; });
+    document.getElementById("aichat-tab").value = name;
+    if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
+  }
+  tabs.forEach(b => b.addEventListener("click", () => show(b.dataset.tab)));
+  window.addEventListener("hashchange", () => show(location.hash.slice(1)));
+  const error = main.querySelector(".errorlist");
+  const errorTab = error && error.closest("section[data-tab]");
+  show(errorTab ? errorTab.dataset.tab : location.hash.slice(1));
+
+  // ---- requests ----
+  async function post(url, fields) {
+    const body = new FormData();
+    Object.entries(fields || {}).forEach(([k, v]) => body.append(k, v));
+    const response = await fetch(url, {method: "POST", body, headers: {"X-CSRFToken": csrf}, credentials: "same-origin"});
+    const answer = await response.json().catch(() => ({ok: false, summary: response.status + " " + response.statusText}));
+    if (!response.ok && answer.message === undefined && answer.summary === undefined) answer.summary = String(response.status);
+    return answer;
+  }
+  const text = (tag, content, cls) => { const el = document.createElement(tag); el.textContent = content; if (cls) el.className = cls; return el; };
+  const leave = () => !dirty || confirm("Unsaved changes on this page will be lost. Go on?");
+
+  function showResult(box, result) {
+    box.className = "aichat-result " + (result.ok ? "ok" : "bad");
+    box.replaceChildren(text("div", result.summary || result.message || ""));
+    if (result.models && result.models.length) box.append(text("div", "Models: " + result.models.join(", "), "help"));
+    (result.notes || []).forEach(note => box.append(text("div", note, "help")));
+  }
+
+  // ---- Reset to preset, starting presets ----
+  root.querySelectorAll(".aichat-post").forEach(button => button.addEventListener("click", async () => {
+    if (button.dataset.confirm && !confirm(button.dataset.confirm)) return;
+    if (!leave()) return;
+    button.disabled = true;
+    await post(urls.preset.replace("__cap__", button.dataset.capability), button.dataset.preset ? {preset: button.dataset.preset} : {});
+    dirty = false;
+    location.reload();
+  }));
+
+  // ---- providers: fields by kind, Check, the context test ----
+  root.querySelectorAll(".aichat-provider").forEach(card => {
+    const kind = card.querySelector("select[name$='-kind']");
+    const timeout = card.querySelector("input[name$='-timeout_seconds']");
+    const apply = () => card.querySelectorAll("[data-kinds]").forEach(row => {
+      row.hidden = !row.dataset.kinds.split(" ").includes(kind.value);
+    });
+    kind.addEventListener("change", () => {
+      apply();
+      if (!card.dataset.pk && timeout && timeout.value === "60" && kind.value === "comfyui") timeout.value = "300";
+    });
+    apply();
+  });
+  root.querySelectorAll(".aichat-check").forEach(button => button.addEventListener("click", async () => {
+    const card = button.closest(".aichat-provider");
+    const box = card.querySelector(".aichat-result");
+    button.disabled = true;
+    box.replaceChildren(text("span", "Checking…", "help"));
+    const result = await post(urls.check.replace("/0/", "/" + button.dataset.pk + "/"));
+    button.disabled = false;
+    showResult(box, result);
+    data.models[button.dataset.pk] = result.models || [];
+    lists();
+    const context = card.querySelector("input[name$='-context_tokens']");
+    if (result.context && context && String(result.context) !== context.value) {
+      context.value = result.context;
+      context.style.outline = "2px solid #e0a800";
+      dirty = true;
+    }
+    const pick = card.querySelector(".aichat-context-model");
+    if (pick && result.models) pick.replaceChildren(...result.models.map(m => text("option", m)));
+  }));
+  root.querySelectorAll(".aichat-context").forEach(button => button.addEventListener("click", async () => {
+    const card = button.closest(".aichat-provider");
+    const box = card.querySelector(".aichat-result");
+    button.disabled = true;
+    box.replaceChildren(text("span", "Sending a long request; loading the model may take a while…", "help"));
+    const result = await post(urls.context.replace("/0/", "/" + button.dataset.pk + "/"),
+                              {model: card.querySelector(".aichat-context-model").value});
+    button.disabled = false;
+    showResult(box, result);
+  }));
+
+  // ---- steps: model lists, Google's free tier, settings ----
+  function lists() {
+    Object.entries(data.models).forEach(([pk, models]) => {
+      let list = document.getElementById("aichat-models-" + pk);
+      if (!list) { list = document.createElement("datalist"); list.id = "aichat-models-" + pk; root.append(list); }
+      list.replaceChildren(...models.map(m => { const o = document.createElement("option"); o.value = m; return o; }));
+    });
+  }
+  lists();
+  root.querySelectorAll(".aichat-step").forEach(step => {
+    const provider = step.querySelector("select[name$='-provider']");
+    const model = step.querySelector("input[name$='-model']");
+    const tier = step.querySelector(".aichat-tier");
+    const update = () => {
+      model.setAttribute("list", "aichat-models-" + provider.value);
+      const limits = data.kinds[provider.value] === "google" && data.freeTier[model.value.trim()];
+      tier.textContent = limits ? `Free tier: ${limits[0]}/min · ${limits[1].toLocaleString()} TPM · ${limits[2].toLocaleString()}/day` : "";
+    };
+    provider.addEventListener("change", update);
+    model.addEventListener("input", update);
+    update();
+    step.querySelector(".aichat-more").addEventListener("click", () => {
+      const row = step.querySelector(".aichat-step-settings");
+      row.hidden = !row.hidden;
+    });
+  });
+
+  // ---- Find, and Add ----
+  root.querySelectorAll(".aichat-find").forEach(button => button.addEventListener("click", async () => {
+    const box = button.closest(".aichat-find-box");
+    const found = box.querySelector(".aichat-found");
+    const address = box.querySelector(".aichat-find-address");
+    button.disabled = true;
+    found.replaceChildren(text("span", "Looking…", "help"));
+    const result = await post(urls.find, {address: address ? address.value : ""});
+    button.disabled = false;
+    const capability = box.closest("[data-capability]");
+    const offers = (result.suggestions || []).filter(s => !capability || s.capability === capability.dataset.capability);
+    if (!offers.length) {
+      found.replaceChildren(text("div", "Nothing found. Looked at: " + (result.looked || []).join(", ") + ".", "help"));
+      return;
+    }
+    const list = document.createElement("ul");
+    offers.forEach(offer => {
+      const item = text("li", `${offer.capability}: ${offer.model} on ${offer.provider} (${offer.base_url}) `);
+      const add = text("button", "Add");
+      add.type = "button";
+      add.className = "button";
+      add.addEventListener("click", async () => {
+        if (!leave()) return;
+        add.disabled = true;
+        const answer = await post(urls.add, {token: offer.token});
+        if (answer.ok) { dirty = false; location.reload(); } else { item.append(text("span", " " + answer.message, "help")); }
+      });
+      item.append(add);
+      list.append(item);
+    });
+    found.replaceChildren(list);
+  }));
+
+  // ---- facts: what the Always ones cost ----
+  const cost = document.getElementById("aichat-facts-cost");
+  function facts() {
+    let chars = 0;
+    root.querySelectorAll(".aichat-fact").forEach(row => {
+      const mode = row.querySelector("select[name$='-mode']");
+      const gone = row.querySelector("input[name$='-DELETE']");
+      if (!mode || mode.value !== "always" || (gone && gone.checked)) return;
+      chars += row.querySelector("textarea[name$='-text']").value.length + row.querySelector("input[name$='-title']").value.length;
+    });
+    const tokens = Math.ceil(chars / data.charsPerToken);
+    let line = `Always facts: about ${tokens.toLocaleString()} tokens with every request.`;
+    if (data.smallestContext) line += ` That is ${Math.round(tokens * 100 / data.smallestContext)}% of the local model's ${data.smallestContext.toLocaleString()}-token context.`;
+    cost.textContent = line;
+  }
+  root.querySelectorAll(".aichat-fact").forEach(row => row.addEventListener("input", facts));
+  root.querySelectorAll(".aichat-fact select, .aichat-fact input[type=checkbox]").forEach(el => el.addEventListener("change", facts));
+  facts();
+
+  // ---- Advanced: Reset ----
+  root.querySelectorAll(".aichat-reset").forEach(button => button.addEventListener("click", () => {
+    const box = document.getElementById(button.dataset.for);
+    if (!box) return;
+    if (box.type === "checkbox") box.checked = JSON.parse(box.dataset.default);
+    else box.value = box.dataset.default;
+    dirty = true;
+  }));
+
+  // ---- Overview: models loaded now ----
+  const live = root.querySelectorAll("[data-live]");
+  if (live.length) {
+    fetch(urls.live, {credentials: "same-origin"}).then(r => r.json()).then(found => {
+      live.forEach(el => {
+        const models = found[el.dataset.live];
+        el.textContent = models === undefined || models === null ? "couldn't ask" : (models.length ? models.join(", ") : "none");
+      });
+    }).catch(() => live.forEach(el => { el.textContent = "couldn't ask"; }));
+  }
+})();
+</script>
+{% endblock %}

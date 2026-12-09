@@ -27,7 +27,8 @@ from google.genai import types
 
 import aichat.ext.client as client_mod
 import aichat.ext.decide as decide_mod
-from aichat.ext.client import SET_ASIDE_STEPS, ChainFailedError, TurnUsage, run_chat
+from aichat.ext.client import ChainFailedError, TurnUsage, run_chat
+from aichat.overrides import BACKOFF_SECONDS as SET_ASIDE_STEPS
 from aichat.ext.cog import _command_rows
 from aichat.ext.gemini_queue import ModelLimiters
 from aichat.ext.local import is_own_server

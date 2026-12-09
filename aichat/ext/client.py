@@ -11,12 +11,13 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 
+from .. import overrides
 from .decide import Decider, Plan, lookup_note, note_overhead
 from .gemini_queue import ModelLimiters, RequestTooLargeError
 from .profiles import Profile
 from .quota import is_daily_quota_error, model_name, retry_delay
 from .tokens import TokenEstimator, data_tokens, request_tokens, text_tokens
-from .tools import MEDIA_TOOLS, ToolContext, build_tools, dispatch, shrink_result
+from .tools import MEDIA_TOOLS, ToolContext, build_tools, dispatch, outside_names, shrink_result
 
 log = logging.getLogger("ballsdex.packages.aichat")
 
@@ -35,27 +36,25 @@ REQUEST_TIMEOUT_SECONDS = 60
 
 # How long a model is kept out of the rotation after a per-minute 429, whatever the 429 asks for:
 # at least long enough not to collect another one at once, never so long that a bad hint stalls it.
-PENALTY_BOUNDS = (5.0, 60.0)
-
+# Advanced: minute_off_min and minute_off_max (5 and 60 seconds).
+#
 # How long a model that failed on the server's side (a 5xx, or no answer in time) is tried after
 # the others: a minute the first time, longer each time it fails again, until it answers (1.9.0).
 # Gemma's free tier has answered 503 for minutes at a time and hung for half a minute. A single
 # minute (1.6.1) had worn off by the next turn, so a model that was down all day still led every
-# turn with a failure.
-SET_ASIDE_STEPS = (60.0, 120.0, 300.0, 900.0)
+# turn with a failure. The Limits tab's back-off (overrides.backoff_seconds: 1, 2, 5, 15 minutes).
 
 # Gemma 4 thinks before every answer unless told not to, and on the free tier that is slow: a
 # 26-token answer has come with 242 tokens of thinking. "minimal" is the level the API accepts for
 # Gemma 4 (a thinking budget, or "low", is refused with a 400). Gemini models keep their default.
 # Matched against the model name without "local:" and with any gateway prefix ("google/"), so a
 # local Gemma 4 (gemma4:e4b on Ollama) is asked too; LocalClient sends it as reasoning_effort.
-THINKING_LEVELS = {r"(^|/)gemma-?4": types.ThinkingLevel.MINIMAL}
+# Advanced: thinking_levels, {pattern: level}.
 # Models that refused the thinking level anyway (a 400 about thinking): asked without it from then on.
 _THINKING_REFUSED: set[str] = set()
 
 # Tokens kept spare when cutting tool results to fit the request cap: the estimate is calibrated to
-# err high, but not by a fixed amount.
-FIT_MARGIN = 200
+# err high, but not by a fixed amount. Advanced: fit_margin (200).
 
 # Turn-level defaults for when no profile is given: 1.5.1's behaviour, no token caps.
 _DEFAULT_PROFILE = Profile(
@@ -204,7 +203,7 @@ def model_supports_search(model: str) -> bool:
 def thinking_config(model: str, level: str | None = None) -> types.ThinkingConfig | None:
     """
     The thinking level to ask `model` for, or None for the model's own default. `level` is the step's
-    own (2.0.0): "auto" (or none given) goes by THINKING_LEVELS; "none" is as little as the model
+    own (2.0.0): "auto" (or none given) goes by Advanced's thinking_levels; "none" is as little as the model
     allows, which an OpenAI-compatible server gets as reasoning_effort "none".
     """
     if model in _THINKING_REFUSED:
@@ -213,9 +212,13 @@ def thinking_config(model: str, level: str | None = None) -> types.ThinkingConfi
         chosen = STEP_THINKING.get(level)
         return types.ThinkingConfig(thinking_level=chosen) if chosen else None
     name = model_name(model).lower()
-    for pattern, found in THINKING_LEVELS.items():
-        if re.search(pattern, name):
-            return types.ThinkingConfig(thinking_level=found)
+    for pattern, found in overrides.value("thinking_levels").items():
+        try:
+            matched = re.search(pattern, name)
+        except re.error:
+            continue
+        if matched and STEP_THINKING.get(found):
+            return types.ThinkingConfig(thinking_level=STEP_THINKING[found])
     return None
 
 
@@ -289,9 +292,10 @@ def failure_reason(exc: BaseException) -> str:
 
 
 def _set_aside(limiters: ModelLimiters, model: str) -> float:
-    """Set `model` aside for the next of SET_ASIDE_STEPS, and say for how long."""
+    """Set `model` aside for the next step of the Limits tab's back-off, and say for how long."""
     limiter = limiters.get(model)
-    seconds = SET_ASIDE_STEPS[min(limiter.strikes, len(SET_ASIDE_STEPS) - 1)]
+    steps = overrides.backoff_seconds()
+    seconds = steps[min(limiter.strikes, len(steps) - 1)]
     limiter.strikes += 1
     limiter.set_aside(seconds)
     return seconds
@@ -313,7 +317,7 @@ async def _prefetch(
     if cap:
         factor = max([meter.factor(m) for m in models] or [1.0])
         base, _ = meter.estimate(models[0] if models else "", history, True)
-        budget = int(cap / factor - FIT_MARGIN - base - note_overhead(plan.lookup, plan.args))
+        budget = int(cap / factor - overrides.value("fit_margin") - base - note_overhead(plan.lookup, plan.args))
         if data_tokens(result) > budget:
             log.info(f"Cutting the planned {plan.lookup} result to about {max(budget, 0)} tokens to fit the request cap")
             result = shrink_result(result, max(budget, 0))
@@ -378,7 +382,7 @@ def _fit_results(
         return results
     # The next request is everything so far plus one user message of results; work in raw
     # (unscaled) tokens, because that's what the result sizes are measured in.
-    raw_cap = cap / meter.factor(model) - FIT_MARGIN
+    raw_cap = cap / meter.factor(model) - overrides.value("fit_margin")
     base, _ = meter.estimate(model, contents + [types.Content(role="user", parts=[])], next_with_tools)
     share = (raw_cap - base) / len(results)
     fitted = []
@@ -473,7 +477,7 @@ async def _run_once(
             # test: after a balance lookup); asked the same again, it answers. Once only, since a
             # reply blocked for safety would come back empty every time.
             meter.usage.empty += 1
-            if not last_round and not asked_again:
+            if not last_round and not asked_again and overrides.value("empty_reply_retry"):
                 asked_again = True
                 continue
         if not calls or last_round:
@@ -554,11 +558,11 @@ async def run_chat(
       so we never waste a call grounding a model whose search quota is zero. If a supported model's
       grounded call still fails, the same model is retried without search before moving on.
     - A per-minute 429 keeps that model out of the rotation for as long as the 429 asks (within
-      PENALTY_BOUNDS), so the next turn goes to another model instead of collecting another 429.
+      Advanced's minute_off_min and minute_off_max), so the next turn goes to another model instead of collecting another 429.
     - A 5xx or a timeout sets that model aside: later turns try the other models first, without
       waiting for it (see RateLimiter.set_aside). A minute the first time, longer each time it
-      fails again, back to a minute once it answers (SET_ASIDE_STEPS).
-    - Gemma 4 is asked for minimal thinking (see THINKING_LEVELS). If a model refuses the level,
+      fails again, back to a minute once it answers (the Limits tab's back-off).
+    - Gemma 4 is asked for minimal thinking (Advanced: thinking_levels). If a model refuses the level,
       the same model is asked again without it, and never sent it again.
     - Automatic function calling (google-genai calling Python functions itself) is switched off:
       the tools are declarations, run here, and the SDK only logged that it was on.
@@ -642,8 +646,8 @@ async def run_chat(
     base_tools: list[types.Tool] = []
     if decls and plan.tools:
         base_tools.append(types.Tool(function_declarations=decls))
-    elif media_decls := [d for d in decls if d.name in MEDIA_TOOLS]:
-        # Planning found no lookup to make, but a file may still be asked for.
+    elif media_decls := [d for d in decls if d.name in MEDIA_TOOLS or d.name in outside_names()]:
+        # Planning found no lookup to make, but a file may still be asked for, or an outside lookup used.
         base_tools.append(types.Tool(function_declarations=media_decls))
 
     # Build the ordered list of (model, toolset) attempts. For a search-capable model with web
@@ -700,7 +704,7 @@ async def run_chat(
                 if on_daily_exhausted is not None:
                     await on_daily_exhausted(model)
             elif getattr(e, "code", None) == 429 and limiters is not None:
-                low, high = PENALTY_BOUNDS
+                low, high = overrides.value("minute_off_min"), overrides.value("minute_off_max")
                 limiters.get(model).penalize(min(max(retry_delay(e), low), high))
             elif (getattr(e, "code", None) or 0) >= 500 and limiters is not None:
                 aside = _set_aside(limiters, model)

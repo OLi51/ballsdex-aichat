@@ -6,6 +6,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 from asgiref.sync import sync_to_async
 
@@ -455,3 +456,63 @@ async def say(cog, user, text, channel=None, **kwargs):
     message = FakeMessage(user, channel, text, **kwargs)
     await cog.on_message(message)
     return message
+
+
+# ---------------- a local HTTP server (media providers, outside lookups) ----------------
+
+
+class MediaServer:
+    """
+    A local HTTP server answering GET and POST. `script(method, path, query, body, headers)` returns
+    bytes, a dict (sent as JSON), or (status, either). Each request is kept as (method, path, query,
+    body, headers), the body parsed as JSON when it is.
+    """
+
+    def __init__(self, script):
+        self.script = script
+        self.requests = []
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _answer(self, method):
+                parts = urlsplit(self.path)
+                length = int(self.headers.get("content-length", 0))
+                raw = self.rfile.read(length) if length else b""
+                try:
+                    body = json.loads(raw) if raw else None
+                except ValueError:
+                    body = raw.decode()
+                query = {k: v[0] for k, v in parse_qs(parts.query).items()}
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                server.requests.append((method, parts.path, query, body, headers))
+                out = server.script(method, parts.path, query, body, headers)
+                status = 200
+                if isinstance(out, tuple):
+                    status, out = out
+                if isinstance(out, (dict, list)):
+                    data, content_type = json.dumps(out).encode(), "application/json"
+                else:
+                    data, content_type = out, "application/octet-stream"
+                self.send_response(status)
+                self.send_header("content-type", content_type)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self._answer("GET")
+
+            def do_POST(self):
+                self._answer("POST")
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()

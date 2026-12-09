@@ -18,33 +18,36 @@ from typing import Any, Iterable
 
 from google.genai import types
 
+from .. import overrides
+
 # Non-digit characters per token, set from scripts/measure_tokens.py so that the estimate lands
 # slightly above the real count. Measured on Gemma 4: prose 4.0-4.6, tool declarations 3.9-4.1,
-# tool calls and results as compact JSON 2.35-2.96.
-PROSE_CHARS_PER_TOKEN = 4.0
-TOOLS_CHARS_PER_TOKEN = 3.8
-DATA_CHARS_PER_TOKEN = 2.3
+# tool calls and results as compact JSON 2.35-2.96. Advanced: chars_per_token_text (4.0),
+# chars_per_token_tools (3.8), chars_per_token_data (2.3).
+PROSE = "text"
+TOOLS = "tools"
+DATA = "data"
 # The chat template's own markers around each message (measured: 5), and around the request (19).
 MESSAGE_OVERHEAD = 6
 REQUEST_OVERHEAD = 20
 
-# How quickly the per-model correction follows the API's reported counts, and how far it may move
-# the raw estimate. The bounds stop one odd response from making the estimate useless.
-CORRECTION_WEIGHT = 0.3
+# How quickly the per-model correction follows the API's reported counts (Advanced:
+# estimate_learning, 0.3), and how far it may move the raw estimate. The bounds stop one odd response
+# from making the estimate useless.
 CORRECTION_BOUNDS = (0.6, 1.6)
 
 
-def text_tokens(text: str | None, chars_per_token: float = PROSE_CHARS_PER_TOKEN) -> int:
-    """Estimated tokens in a piece of text: each digit is one, the rest `chars_per_token` a token."""
+def text_tokens(text: str | None, kind: str = PROSE) -> int:
+    """Estimated tokens in a piece of text: each digit is one, the rest at `kind`'s characters a token."""
     if not text:
         return 0
     digits = sum(ch.isdigit() for ch in text)
-    return digits + math.ceil((len(text) - digits) / chars_per_token)
+    return digits + math.ceil((len(text) - digits) / overrides.value(f"chars_per_token_{kind}"))
 
 
 def data_tokens(value: Any) -> int:
     """Estimated tokens in a value sent as JSON: tool call arguments and tool results."""
-    return text_tokens(_dumps(value), DATA_CHARS_PER_TOKEN)
+    return text_tokens(_dumps(value), DATA)
 
 
 def _dumps(value: Any) -> str:
@@ -59,7 +62,7 @@ LOOKUP_NOTE_PREFIX = "[Looked up for this message"
 def part_tokens(part: types.Part) -> int:
     if part.text is not None:
         if part.text.startswith(LOOKUP_NOTE_PREFIX):
-            return text_tokens(part.text, DATA_CHARS_PER_TOKEN)
+            return text_tokens(part.text, DATA)
         return text_tokens(part.text)
     if part.function_call is not None:
         return text_tokens(part.function_call.name) + data_tokens(part.function_call.args or {})
@@ -80,7 +83,7 @@ def tools_tokens(decls: Iterable[types.FunctionDeclaration]) -> int:
     return sum(
         text_tokens(
             _dumps({"name": d.name, "description": d.description, "parameters": d.parameters_json_schema}),
-            TOOLS_CHARS_PER_TOKEN,
+            TOOLS,
         )
         for d in decls
     )
@@ -116,4 +119,4 @@ class TokenEstimator:
         low, high = CORRECTION_BOUNDS
         ratio = min(max(reported / raw, low), high)
         current = self.factor(model)
-        self._factor[model] = current + CORRECTION_WEIGHT * (ratio - current)
+        self._factor[model] = current + overrides.value("estimate_learning") * (ratio - current)

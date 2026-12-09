@@ -36,7 +36,7 @@ from google.genai import types
 
 from .gemini_queue import RateLimiter
 from .quota import UNMETERED_MODELS, DailyBudget, is_daily_quota_error, retry_delay
-from .tokens import DATA_CHARS_PER_TOKEN, LOOKUP_NOTE_PREFIX, text_tokens
+from .tokens import DATA, LOOKUP_NOTE_PREFIX, text_tokens
 from .tools import COLLECTION_SORTS, INSTANCE_SORTS
 
 log = logging.getLogger("ballsdex.packages.aichat")
@@ -465,4 +465,4 @@ def lookup_note(name: str, args: dict[str, Any], result: dict) -> str:
 
 def note_overhead(name: str, args: dict[str, Any]) -> int:
     """Estimated tokens of a lookup note around its result."""
-    return text_tokens(lookup_note(name, args, {}), DATA_CHARS_PER_TOKEN)
+    return text_tokens(lookup_note(name, args, {}), DATA)

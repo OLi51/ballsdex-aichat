@@ -31,6 +31,7 @@ import aiohttp  # always there: discord.py depends on it
 from google.genai import errors as genai_errors
 from google.genai import types
 
+from .. import overrides
 from ..addresses import is_own_server  # noqa: F401 (re-exported: the cog imports it from here)
 from .quota import BudgetExhaustedError, model_name
 from .tokens import request_tokens
@@ -39,7 +40,8 @@ log = logging.getLogger("ballsdex.packages.aichat")
 
 LOCAL = "local"
 
-# A quarter of the context is kept for the reply (and any thinking before it).
+# A quarter of the context is kept for the reply (and any thinking before it): the thresholds below
+# are worked out with this share; a turn keeps Advanced's reply_share_percent (reply_room).
 REPLY_SHARE = 4
 # From this context size up, a turn gets Gemini's rounds and rows instead of Gemma's.
 ROOMY_CONTEXT = 16_384
@@ -60,15 +62,21 @@ _last_truncation_warning = float("-inf")
 # Reasoning models (Qwen 3, DeepSeek R1 and others) on some servers put their thinking in the reply.
 _THINK_RE = re.compile(r"<think>.*?(</think>|$)", re.DOTALL)
 
-# A thinking level, as run_chat asks for it (client.THINKING_LEVELS), in OpenAI's reasoning_effort.
-# Ollama takes "none" and then doesn't reason at all: a one-line answer from gemma4:e4b took 4.3 s
-# that way and 16.3 s at "low", and without either a reply spent ~900 output tokens no one saw.
-REASONING_EFFORT = {
-    types.ThinkingLevel.MINIMAL: "none",
-    types.ThinkingLevel.LOW: "low",
-    types.ThinkingLevel.MEDIUM: "medium",
-    types.ThinkingLevel.HIGH: "high",
-}
+# A thinking level, as run_chat asks for it (client.thinking_config), in OpenAI's reasoning_effort
+# (Advanced: reasoning_effort). Ollama takes "none" and then doesn't reason at all: a one-line answer
+# from gemma4:e4b took 4.3 s that way and 16.3 s at "low", and without either a reply spent ~900
+# output tokens no one saw.
+
+
+def reply_room(context: int) -> int:
+    """The tokens of a local context kept for the reply (Advanced: reply_share_percent)."""
+    return context * overrides.value("reply_share_percent") // 100
+
+
+def reasoning_effort(level) -> str | None:
+    name = str(getattr(level, "value", level) or "").lower()
+    return overrides.value("reasoning_effort").get(name)
+
 
 # Servers that refused keep_alive (a 400 naming it): sent without it from then on.
 _KEEP_ALIVE_REFUSED: set[str] = set()
@@ -279,7 +287,7 @@ class LocalClient:
         if decls:
             body["tools"] = to_tools(decls)
         thinking = config.thinking_config
-        effort = REASONING_EFFORT.get(thinking.thinking_level) if thinking is not None else None
+        effort = reasoning_effort(thinking.thinking_level) if thinking is not None else None
         if effort:
             # A server that refuses it answers 400 about "reasoning"; run_chat then asks again
             # without a thinking level, and never sends this model one again.
@@ -301,7 +309,7 @@ class LocalClient:
         if config.top_p is not None:
             fields["top_p"] = config.top_p
         if config.max_output_tokens:
-            room = max(self.context_tokens - estimate, self.context_tokens // REPLY_SHARE)
+            room = max(self.context_tokens - estimate, reply_room(self.context_tokens))
             fields["max_tokens"] = min(config.max_output_tokens, room)
         if config.stop_sequences:
             fields["stop"] = list(config.stop_sequences)
@@ -402,14 +410,13 @@ class LocalClient:
 
 class LocalLine:
     """
-    The local model's own line: at most `limit` turns at once, and at most WAITING_PER_SLOT times
+    The local model's own line: at most `limit` turns at once, and at most waiting_per_slot times
     that waiting for a slot. Anyone past that is turned away (LocalBusyError).
 
     Separate from the cloud queue on purpose. That queue runs one turn at a time for the sake of
     Google's per-minute quota, and a local turn there would hold every Google turn behind it.
     """
 
-    WAITING_PER_SLOT = 2
 
     def __init__(self, limit: int = 1):
         self.limit = max(limit, 1)
@@ -428,7 +435,7 @@ class LocalLine:
     @property
     def can_wait(self) -> bool:
         """A turn sent now would start, or find a place in the line."""
-        return self.has_room or self._waiting < self.limit * self.WAITING_PER_SLOT
+        return self.has_room or self._waiting < self.limit * overrides.value("waiting_per_slot")
 
     async def run(self, factory: Callable[[], Awaitable[T]], timeout: float) -> T:
         if not self.can_wait:

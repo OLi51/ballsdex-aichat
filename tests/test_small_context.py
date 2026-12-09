@@ -4,7 +4,8 @@ import pytest
 from fakes import FakeUser, JsonServer, completion, lane_profile_of, make_cog, say
 
 import aichat.ext.cog as cog_mod
-from aichat.ext.tools import SHORT_DESCRIPTIONS, build_tools, choose_tools
+from aichat.ext.tools import build_tools, choose_tools
+from aichat.overrides import SHORT_DESCRIPTIONS
 from aichat.models import AIChatSettings
 
 ALICE = FakeUser(1, "alice")

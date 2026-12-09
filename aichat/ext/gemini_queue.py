@@ -53,7 +53,7 @@ class RateLimiter:
         self._last_call = float("-inf")
         self._blocked_until = float("-inf")
         self._aside_until = float("-inf")
-        # Server-side failures in a row, for how long the next set_aside lasts (client.SET_ASIDE_STEPS).
+        # Server-side failures in a row, for how long the next set_aside lasts (the Limits tab's back-off).
         self.strikes = 0
         # [timestamp, tokens] per request still inside the window; lists, so settle() can fix one.
         self._window: deque[list[float]] = deque()
@@ -201,6 +201,15 @@ class ModelLimiters:
             limiter = RateLimiter(*self._rate(model))
             self._limiters[model] = limiter
         return limiter
+
+    def held_back(self) -> dict[str, float]:
+        """The models set aside or held back after a 429 right now, with until when (time.monotonic())."""
+        now = time.monotonic()
+        return {
+            model: until
+            for model, limiter in self._limiters.items()
+            if (until := max(limiter._aside_until, limiter._blocked_until)) > now
+        }
 
     def order(self, models: list[str], exhausted: set[str] | None = None, tokens: int = 0) -> list[str]:
         """

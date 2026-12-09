@@ -135,8 +135,8 @@ class AIChatSettings(models.Model):
         max_length=8,
         choices=ReplyLength.choices,
         default=ReplyLength.NORMAL,
-        help_text="Sets the reply's output cap only (short 300 tokens, normal 800, long 2,000), so no extra "
-        "instructions are sent.",
+        help_text="Sets the reply's output cap only (short 512 tokens, normal 2,048, long 8,192; Advanced changes "
+        "them), so no extra instructions are sent. A step's own output cap wins.",
     )
     answer_mentions = models.BooleanField(default=True, help_text="Answer messages that mention the bot.")
     answer_replies = models.BooleanField(
@@ -195,7 +195,7 @@ class AIChatSettings(models.Model):
         help_text="A Google step stops for the day at this share of its requests a day.",
     )
 
-    # Advanced tab: every built-in number and text that has been changed, by name (see ext/knobs.py).
+    # Advanced tab: every built-in number and text that has been changed, by name (see overrides.py).
     overrides = models.JSONField(default=dict, blank=True)
 
     class Meta:
@@ -549,3 +549,22 @@ class Turn(models.Model):
 
     def __str__(self) -> str:
         return f"{self.created_at:%Y-%m-%d %H:%M} {self.capability} {self.outcome}"
+
+
+class Status(models.Model):
+    """
+    What the bot knows that the admin panel can't see for itself, by name: whether /chat is synced and
+    plain DMs arrive ("discord"), and which models are set aside until when ("aside"). The bot writes
+    these; the Overview tab reads them.
+    """
+
+    name = models.CharField(max_length=32, unique=True)
+    value = models.JSONField(default=dict, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "aichat_status"
+        verbose_name_plural = "Status"
+
+    def __str__(self) -> str:
+        return self.name

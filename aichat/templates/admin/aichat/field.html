@@ -1,0 +1,4 @@
+<div class="aichat-row{% if box.errors %} aichat-error{% endif %}"{% if kinds %} data-kinds="{{ kinds }}"{% endif %}>
+  <div class="aichat-label">{{ box.label_tag }}</div>
+  <div>{{ box }}{% if box.help_text %}<div class="help">{{ box.help_text }}</div>{% endif %}{{ box.errors }}</div>
+</div>

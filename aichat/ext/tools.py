@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -5,6 +6,9 @@ from datetime import timezone as dt_timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Awaitable, Callable
+from urllib.parse import quote
+
+import aiohttp  # always there: discord.py depends on it
 
 from django.db.models import Count, Max, Q
 from django.db.models.functions import Length
@@ -15,6 +19,8 @@ from bd_models.models import Ball, BallInstance, Special
 from bd_models.models import Player as PlayerModel
 from settings.models import settings
 
+from .. import overrides
+from ..overrides import TOOL_DESCRIPTIONS
 from ..presets import IMAGE, SONG, SPEECH
 from .tokens import data_tokens
 
@@ -508,10 +514,7 @@ async def get_ball_image(ctx: ToolContext, name: str) -> dict:
 def _decl_collection(rows_default: int, rows_max: int) -> types.FunctionDeclaration:
     return types.FunctionDeclaration(
         name="get_my_collection",
-        description="The speaker's own collection: totals (owned, kinds, completion; never affected by "
-        "the filters) and one row per kind they own, with copies, rarity, attack, health and last catch "
-        "date. rarity is a spawn weight: lower is rarer. Pick sort_by to fit the question. Only ever "
-        "the speaker's own.",
+        description=TOOL_DESCRIPTIONS["get_my_collection"],
         parameters_json_schema={
             "type": "object",
             "properties": {
@@ -534,10 +537,7 @@ def _decl_collection(rows_default: int, rows_max: int) -> types.FunctionDeclarat
 def _decl_instances(rows_default: int, rows_max: int) -> types.FunctionDeclaration:
     return types.FunctionDeclaration(
         name="get_my_instances",
-        description="The speaker's individual copies: one row per copy with its ID, its own attack and "
-        "health, bonus %, catch date, and special/favorite when set. Use it for particular copies (best "
-        "roll, a copy's stats, recent catches, specials); get_my_collection is for totals. Only ever "
-        "the speaker's own.",
+        description=TOOL_DESCRIPTIONS["get_my_instances"],
         parameters_json_schema={
             "type": "object",
             "properties": {
@@ -558,22 +558,19 @@ def _decl_instances(rows_default: int, rows_max: int) -> types.FunctionDeclarati
 
 _DECL_BALANCE = types.FunctionDeclaration(
     name="get_my_balance",
-    description="How much in-game currency the speaker has. Only ever the speaker's own.",
+    description=TOOL_DESCRIPTIONS["get_my_balance"],
     parameters_json_schema={"type": "object", "properties": {}},
 )
 
 _DECL_EVENTS = types.FunctionDeclaration(
     name="list_special_events",
-    description="Special events (limited-time backgrounds), past, current and future. Only those with "
-    "active=true can be caught now. Call events by name; the emoji is decoration.",
+    description=TOOL_DESCRIPTIONS["list_special_events"],
     parameters_json_schema={"type": "object", "properties": {}},
 )
 
 _DECL_COMMANDS = types.FunctionDeclaration(
     name="list_bot_commands",
-    description="Your lookup of the bot's slash commands. It isn't a command itself, and players don't see "
-    "what it returns, so name the commands in your reply. Use it instead of guessing when someone asks "
-    "what commands there are or how to do something (earn currency, catch, trade, see their collection).",
+    description=TOOL_DESCRIPTIONS["list_bot_commands"],
     parameters_json_schema={
         "type": "object",
         "properties": {
@@ -584,7 +581,7 @@ _DECL_COMMANDS = types.FunctionDeclaration(
 
 _DECL_BALL_INFO = types.FunctionDeclaration(
     name="get_ball_info",
-    description="Stats of one released collectible: rarity (lower is rarer), attack, health, ability.",
+    description=TOOL_DESCRIPTIONS["get_ball_info"],
     parameters_json_schema={
         "type": "object",
         "properties": {"name": {"type": "string", "description": "Its name."}},
@@ -598,7 +595,7 @@ def _decl_search(rows_default: int, rows_max: int) -> types.FunctionDeclaration:
     default, cap = _search_rows(rows_default, rows_max)
     return types.FunctionDeclaration(
         name="search_collectibles",
-        description="Released collectibles whose name contains a fragment (or any), rarest first.",
+        description=TOOL_DESCRIPTIONS["search_collectibles"],
         parameters_json_schema={
             "type": "object",
             "properties": {
@@ -611,7 +608,7 @@ def _decl_search(rows_default: int, rows_max: int) -> types.FunctionDeclaration:
 
 _DECL_IMAGE = types.FunctionDeclaration(
     name="get_ball_image",
-    description="Attach the artwork of one released collectible to the reply.",
+    description=TOOL_DESCRIPTIONS["get_ball_image"],
     parameters_json_schema={
         "type": "object",
         "properties": {"name": {"type": "string", "description": "Its name."}},
@@ -620,14 +617,8 @@ _DECL_IMAGE = types.FunctionDeclaration(
 )
 
 def _decl_facts(titles: tuple[str, ...], short: bool = False) -> types.FunctionDeclaration:
-    listed = "; ".join(titles)
-    if short:
-        description = f"The owner's notes on: {listed}."
-    else:
-        description = (
-            f"The bot owner's notes about this bot and server, on: {listed}. Look one up by its title when "
-            "it may answer the question, and trust it over your guesses."
-        )
+    key = "tool_short.look_up_facts" if short else "tool.look_up_facts"
+    description = overrides.fill(overrides.value(key).strip() or overrides.DEFAULTS[key], titles="; ".join(titles))
     return types.FunctionDeclaration(
         name="look_up_facts",
         description=description,
@@ -641,7 +632,7 @@ def _decl_facts(titles: tuple[str, ...], short: bool = False) -> types.FunctionD
 
 _DECL_MAKE_IMAGE = types.FunctionDeclaration(
     name="make_image",
-    description="Make a picture and post it after your reply. Only when someone asks for a picture.",
+    description=TOOL_DESCRIPTIONS["make_image"],
     parameters_json_schema={
         "type": "object",
         "properties": {
@@ -656,7 +647,7 @@ _DECL_MAKE_IMAGE = types.FunctionDeclaration(
 
 _DECL_MAKE_SONG = types.FunctionDeclaration(
     name="make_song",
-    description="Make a short song and post it after your reply. Only when someone asks for a song.",
+    description=TOOL_DESCRIPTIONS["make_song"],
     parameters_json_schema={
         "type": "object",
         "properties": {
@@ -670,7 +661,7 @@ _DECL_MAKE_SONG = types.FunctionDeclaration(
 
 _DECL_SAY_ALOUD = types.FunctionDeclaration(
     name="say_aloud",
-    description="Read text aloud, posted as a voice clip after your reply. Only when someone asks to hear it.",
+    description=TOOL_DESCRIPTIONS["say_aloud"],
     parameters_json_schema={
         "type": "object",
         "properties": {"text": {"type": "string", "description": "Exactly what to say."}},
@@ -706,24 +697,61 @@ _HANDLERS = {
     "say_aloud": say_aloud,
 }
 
+# --- Outside lookups (2.0.0, Advanced) ---
+#
+# Endpoints of the owner's own that the AI may read, each a lookup: GET only, the address as the owner
+# wrote it, and only the parameters they named, filled in after the host and URL-encoded
+# (overrides._check_outside). What comes back is cut to the lookup's `keep` characters.
+
+OUTSIDE_MAX_BYTES = 1024 * 1024
+
+
+def outside_names() -> set[str]:
+    return {item["name"] for item in overrides.outside_lookups()}
+
+
+def _decl_outside(item: dict) -> types.FunctionDeclaration:
+    properties = {name: {"type": "string", "description": text} for name, text in item["params"].items()}
+    return types.FunctionDeclaration(
+        name=item["name"],
+        description=item["description"],
+        parameters_json_schema={"type": "object", "properties": properties, "required": sorted(properties)},
+    )
+
+
+def outside_url(template: str, args: dict, params: dict) -> str:
+    """The lookup's address with the model's values for its named parameters, each URL-encoded."""
+    values = {name: quote(str(args.get(name, "")), safe="") for name in params}
+    return overrides.fill(template, **values)
+
+
+async def look_up_outside(item: dict, args: dict) -> dict:
+    url = outside_url(item["url"], args, item["params"])
+    timeout = aiohttp.ClientTimeout(total=item["timeout"])
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            # No redirects: the address stays the one the owner wrote.
+            async with session.get(url, allow_redirects=False) as response:
+                raw = await response.content.read(OUTSIDE_MAX_BYTES)
+                status = response.status
+    except (aiohttp.ClientError, TimeoutError) as e:
+        return {"error": f"{item['name']} couldn't be reached ({type(e).__name__})."}
+    if not 200 <= status < 300:
+        return {"error": f"{item['name']} answered {status}."}
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        text = json.dumps(json.loads(text), ensure_ascii=False, separators=(",", ":"))
+    except ValueError:
+        pass
+    keep = item["keep"]
+    return {"answer": text[:keep], **({"cut": True} if len(text) > keep else {})}
+
+
 # --- Small-context mode (2.0.0) ---
 #
 # A model with a 4K context pays for every declaration on every round. In this mode each tool is
 # declared with one short line and no notes on its parameters, and only the tools the message seems
-# to want are sent (choose_tools).
-SHORT_DESCRIPTIONS = {
-    "get_my_collection": "The speaker's own collection: totals, and a row per kind. Lower rarity is rarer.",
-    "get_my_instances": "The speaker's own copies, a row each, with their own stats.",
-    "list_bot_commands": "The bot's slash commands. Name them in your reply.",
-    "list_special_events": "Special events. active=true can be caught now.",
-    "get_my_balance": "The speaker's own currency.",
-    "get_ball_info": "One collectible's stats. Lower rarity is rarer.",
-    "search_collectibles": "Collectibles whose name has a fragment, rarest first.",
-    "get_ball_image": "Attach one collectible's artwork to the reply.",
-    "make_image": "Make a picture someone asked for. Prompt in English.",
-    "make_song": "Make a song someone asked for. Prompt: genre, mood, instruments.",
-    "say_aloud": "Read text aloud as a voice clip, when asked.",
-}
+# to want are sent (choose_tools). The short lines are Advanced's tool_short items.
 
 # The words that point at each lookup, as the start of a word ("collect" finds "collection").
 _TOPICS: dict[str, tuple[str, ...]] = {
@@ -754,17 +782,19 @@ def _topic_words(name: str) -> tuple[str, ...]:
 def choose_tools(question: str, names: list[str]) -> set[str]:
     """
     The lookups in `names` that `question` seems to want: those whose words it has. The owner's facts
-    always, since what they say is the one source of the game's rules. When it names none of the
+    always, since what they say is the one source of the game's rules, and their outside lookups. When it names none of the
     others, all of them: a question in another language, or put in other words, loses nothing.
     """
     text = " ".join(question.lower().split())
-    chosen = {name for name in names if name == "look_up_facts"}
+    # The facts, and the owner's outside lookups, have no words of their own: they always go.
+    always = {name for name in names if name not in _TOPICS}
+    chosen = set()
     for name in names:
         if any(re.search(r"(^|\W)" + re.escape(word), text) for word in _topic_words(name)):
             chosen.add(name)
-    if not chosen - {"look_up_facts"}:
+    if not chosen:
         return set(names)
-    return chosen
+    return chosen | always
 
 
 def _shortened(decl: types.FunctionDeclaration) -> types.FunctionDeclaration:
@@ -773,10 +803,27 @@ def _shortened(decl: types.FunctionDeclaration) -> types.FunctionDeclaration:
     properties = {
         key: {k: v for k, v in prop.items() if k != "description"} for key, prop in schema.get("properties", {}).items()
     }
+    key = f"tool_short.{decl.name}"
+    description = decl.description
+    if key in overrides.KNOBS and decl.name != "look_up_facts":
+        description = overrides.value(key).strip() or overrides.DEFAULTS[key]
     return types.FunctionDeclaration(
         name=decl.name,
-        description=SHORT_DESCRIPTIONS.get(decl.name, decl.description),
+        description=description,
         parameters_json_schema={**schema, "properties": properties},
+    )
+
+
+def _described(decl: types.FunctionDeclaration) -> types.FunctionDeclaration:
+    """The declaration with Advanced's description for it, when the owner changed it."""
+    key = f"tool.{decl.name}"
+    if key not in overrides.KNOBS or decl.name == "look_up_facts":
+        return decl
+    description = overrides.value(key).strip() or overrides.DEFAULTS[key]
+    if description == decl.description:
+        return decl
+    return types.FunctionDeclaration(
+        name=decl.name, description=description, parameters_json_schema=decl.parameters_json_schema
     )
 
 
@@ -812,6 +859,8 @@ def build_tools(
     wasn't offered this time still gets its answer.
 
     `media` (2.0.0): the kinds of file this person may ask for (image, song, speech), each a tool.
+
+    The owner's outside lookups (Advanced) are always added, and every description is Advanced's.
     """
     decls = [_decl_collection(rows_default, rows_max), _decl_instances(rows_default, rows_max)]
     if commands:
@@ -827,6 +876,8 @@ def build_tools(
     if fact_titles:
         decls.append(_decl_facts(tuple(fact_titles), short=small))
     decls += [_MEDIA_DECLS[kind] for kind in (IMAGE, SONG, SPEECH) if kind in media]
+    decls += [_decl_outside(item) for item in overrides.outside_lookups()]
+    decls = [_described(d) for d in decls]
     allowed = {d.name for d in decls}
     if small:
         chosen = choose_tools(question or "", [d.name for d in decls])
@@ -839,6 +890,9 @@ async def dispatch(name: str, args: dict, ctx: ToolContext) -> dict:
         return {"error": f"The {name} tool is disabled on this server."}
     handler = _HANDLERS.get(name)
     if not handler:
+        outside = next((item for item in overrides.outside_lookups() if item["name"] == name), None)
+        if outside is not None:
+            return await look_up_outside(outside, args)
         return {"error": f"Unknown tool {name}"}
     try:
         if name in _CTX_AWARE:
