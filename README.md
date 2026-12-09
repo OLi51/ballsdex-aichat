@@ -599,16 +599,35 @@ counts from the bot's next turn, without a restart; a value that can't be used f
 default, with a warning in the log. Only changed values are stored.
 
 - **Debug footer**: in the channels listed, each reply ends with `-# model · seconds`.
-- **Outside lookups (GET)**: endpoints of your own the AI may read, each a lookup. A JSON list;
+- **Outside lookups**: endpoints of your own the AI may read, each a lookup. A JSON list;
   each item has a `name`, a `description` (how the AI knows when to use it), a `url` whose host is
   fixed (parameters go after it), the `params` the AI may fill in, a `timeout` (1–60 s, 10 by
-  default) and `keep`, the characters of the answer kept (2,000 by default). aichat only sends
-  GET, doesn't follow redirects, and fills in only the named parameters:
+  default) and `keep`, the characters of the answer kept (2,000 by default). Optional: `headers`
+  (a value may be an `env:` or `file:` reference, so a token stays out of the settings), `per_day`
+  (how many calls a day; none for GET unless you set one) and `"on": false` to switch one off.
+  aichat doesn't follow redirects and fills in only the named parameters, URL-encoded:
 
   ```json
   [{"name": "weather", "description": "Today's weather in a city.",
     "url": "https://example.com/weather?city={city}", "params": {"city": "The city."},
     "timeout": 10, "keep": 2000}]
+  ```
+
+  **POST** is for an endpoint that takes its question as a body, such as a search API. Its `url` is
+  fixed (no parameters in it); the parameters go in a `body` template, a JSON object whose strings
+  may hold `{name}` (each value goes in as a JSON string, so it can't change the body's shape; with
+  no template, the body is `{"name": "value"}` for each parameter). It needs `"reads_only": true`,
+  your word that the endpoint only reads: aichat's lookups never change anything, and a POST is the
+  one way in where that rests on you. It may be called `per_day` times a day (100 by default, up to
+  10,000). Every outside call is logged with what was sent (`Outside lookup stock: POST shop.example
+  answered 200, 412 bytes in 0.3 s; sent item='rope'`) and counted in Daily usage as
+  `outside:<name>`:
+
+  ```json
+  [{"name": "stock", "description": "Whether the shop has an item in stock.",
+    "url": "https://shop.example/api/search", "method": "POST", "reads_only": true,
+    "params": {"item": "The item."}, "body": {"query": {"text": "{item}"}, "limit": 5},
+    "headers": {"Authorization": "env:SHOP_TOKEN"}, "per_day": 200}]
   ```
 
 **Export** saves every setting, provider, route, step and fact as JSON, with keys left out (and any

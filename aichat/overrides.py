@@ -300,14 +300,15 @@ def _knobs() -> list[Knob]:
         Knob(
             "outside_lookups",
             "Outside lookups",
-            "Outside lookups (GET)",
+            "Outside lookups (GET and POST)",
             [],
             JSON,
-            "Endpoints of your own the AI may read, each a lookup. Only GET; the address's host stays as "
-            "written, and only the named parameters are filled in, after it. keep: characters of the answer "
-            'kept. Each: {"name": "weather", "description": "Today\'s weather in a city.", '
+            "Endpoints of your own the AI may read, each a lookup. The address's host stays as written, and only "
+            "the named parameters are filled in, after it. keep: characters of the answer kept. Each: "
+            '{"name": "weather", "description": "Today\'s weather in a city.", '
             '"url": "https://example.com/weather?city={city}", "params": {"city": "The city."}, '
-            '"timeout": 10, "keep": 2000}',
+            '"timeout": 10, "keep": 2000}. A POST one has a fixed url, its parameters in a "body" '
+            'template, "reads_only": true, and "per_day" (100 by default).',
         ),
     ]
     return knobs
@@ -442,6 +443,27 @@ OUTSIDE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
 OUTSIDE_TIMEOUT = 10
 OUTSIDE_KEEP = 2_000
 OUTSIDE_KEEP_MAX = 20_000
+# A POST lookup always has a daily cap (a GET one only if the owner gives it one).
+OUTSIDE_POST_PER_DAY = 100
+OUTSIDE_PER_DAY_MAX = 10_000
+OUTSIDE_KEYS = {
+    "name", "description", "url", "params", "timeout", "keep", "on",
+    "method", "body", "reads_only", "headers", "per_day",
+}
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+
+
+def body_placeholders(body) -> set[str]:
+    """The {name}s in a POST body template's strings; its keys stay as written."""
+    if isinstance(body, str):
+        return set(_PLACEHOLDER_RE.findall(body))
+    parts = body.values() if isinstance(body, dict) else body if isinstance(body, list) else ()
+    return set().union(*(body_placeholders(part) for part in parts))
+
+
+def outside_per_day(item: dict) -> int:
+    """A lookup's daily cap: its own, or 100 for a POST one; 0 is none."""
+    return item.get("per_day", OUTSIDE_POST_PER_DAY if item.get("method") == "POST" else 0)
 
 
 def _check_outside(items: list):
@@ -450,6 +472,9 @@ def _check_outside(items: list):
         where = f"Lookup {index}"
         if not isinstance(item, dict):
             raise Invalid(f"{where}: should be an object.")
+        if stray := sorted(set(item) - OUTSIDE_KEYS):
+            known = ", ".join(sorted(OUTSIDE_KEYS))
+            raise Invalid(f"{where}: {', '.join(stray)} isn't something a lookup has ({known}).")
         name = item.get("name")
         if not isinstance(name, str) or not OUTSIDE_NAME_RE.match(name):
             raise Invalid(f"{where}: name should be 3 to 41 lowercase letters, digits or _, starting with a letter.")
@@ -464,6 +489,21 @@ def _check_outside(items: list):
             raise Invalid(f"{where}: url should start with http:// or https://.")
         if "{" in (urlsplit(url).netloc or "{"):
             raise Invalid(f"{where}: the address's host is fixed; parameters go after it.")
+        method = item.get("method", "GET")
+        if method not in ("GET", "POST"):
+            raise Invalid(f'{where}: method should be "GET" or "POST".')
+        if method == "POST":
+            if item.get("reads_only") is not True:
+                raise Invalid(
+                    f'{where}: a POST lookup needs "reads_only": true, your word that the endpoint only reads '
+                    "and changes nothing. aichat's lookups never change anything."
+                )
+            if _PLACEHOLDER_RE.search(url):
+                raise Invalid(f"{where}: a POST lookup's url is fixed; its parameters go in the body.")
+            if item.get("body") is not None and not isinstance(item["body"], (dict, list)):
+                raise Invalid(f"{where}: body should be a JSON object or list.")
+        elif "body" in item:
+            raise Invalid(f"{where}: only a POST lookup has a body.")
         params = item.get("params", {})
         if not isinstance(params, dict) or not all(
             isinstance(k, str) and re.match(r"^[a-z_]+$", k) and isinstance(v, str) for k, v in params.items()
@@ -472,6 +512,18 @@ def _check_outside(items: list):
         unknown = set(_PLACEHOLDER_RE.findall(url)) - set(params)
         if unknown:
             raise Invalid(f"{where}: the url uses {', '.join(sorted(unknown))}, which params doesn't name.")
+        unknown = body_placeholders(item.get("body")) - set(params)
+        if unknown:
+            raise Invalid(f"{where}: the body uses {', '.join(sorted(unknown))}, which params doesn't name.")
+        headers = item.get("headers", {})
+        if not isinstance(headers, dict) or not all(
+            isinstance(k, str) and _HEADER_NAME_RE.match(k) and isinstance(v, str) and not {"\r", "\n"} & set(v)
+            for k, v in headers.items()
+        ):
+            raise Invalid(f'{where}: headers should be {{"Name": "value"}}; a value may be env:NAME or file:/path.')
+        per_day, low = outside_per_day(item), 1 if method == "POST" else 0
+        if isinstance(per_day, bool) or not isinstance(per_day, int) or not low <= per_day <= OUTSIDE_PER_DAY_MAX:
+            raise Invalid(f"{where}: per_day should be a whole number from {low} to {OUTSIDE_PER_DAY_MAX:,}.")
         for key, low, high in (("timeout", 1, 60), ("keep", 100, OUTSIDE_KEEP_MAX)):
             number = item.get(key, low)
             if isinstance(number, bool) or not isinstance(number, int) or not low <= number <= high:
@@ -501,11 +553,14 @@ _CHECKS = {"outside_lookups": _check_outside, "thinking_levels": _check_levels, 
 
 
 def outside_lookups() -> list[dict]:
-    """The owner's outside lookups that are on, each with its timeout and how much it keeps."""
+    """The owner's outside lookups that are on, each with its method, timeout, cap and how much it keeps."""
     return [
         {
             **item,
+            "method": item.get("method", "GET"),
             "params": dict(item.get("params") or {}),
+            "headers": dict(item.get("headers") or {}),
+            "per_day": outside_per_day(item),
             "timeout": item.get("timeout") or OUTSIDE_TIMEOUT,
             "keep": item.get("keep") or OUTSIDE_KEEP,
         }

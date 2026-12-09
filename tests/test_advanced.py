@@ -11,8 +11,8 @@ from google.genai import types
 from aichat import overrides
 from aichat.ext.client import ChainFailedError, run_chat, thinking_config
 from aichat.ext.gemini_queue import ModelLimiters
-from aichat.ext.tools import build_tools, outside_url
-from aichat.models import AIChatSettings
+from aichat.ext.tools import build_tools, look_up_outside, outside_body, outside_url
+from aichat.models import AIChatSettings, DailyUsage
 
 ALICE = FakeUser(1, "alice")
 
@@ -57,6 +57,35 @@ def test_outside_lookups_keep_their_host_and_name_what_they_fill():
             overrides.read("outside_lookups", [bad])
     with pytest.raises(overrides.Invalid, match="taken"):
         overrides.read("outside_lookups", [good, good])
+
+
+def test_a_post_lookup_reads_only_from_a_fixed_url_with_a_daily_cap():
+    good = {"name": "stock", "description": "Stock.", "url": "https://x.test/q", "method": "POST", "reads_only": True,
+            "params": {"item": "The item."}, "body": {"query": {"item": "{item}"}}}
+    assert overrides.read("outside_lookups", [good]) == [good]
+    for bad, why in (
+        ({k: v for k, v in good.items() if k != "reads_only"}, "reads_only"),
+        ({**good, "reads_only": "yes"}, "reads_only"),
+        ({**good, "url": "https://x.test/q/{item}"}, "fixed"),
+        ({**good, "body": {"q": "{other}"}}, "body uses other"),
+        ({**good, "body": "item={item}"}, "object or list"),
+        ({**good, "method": "PUT"}, "GET"),
+        ({**good, "per_day": 0}, "per_day"),
+        ({**good, "headers": {"X-Key": "a\nb"}}, "headers"),
+        ({**good, "perday": 5}, "perday isn't"),
+        ({k: v for k, v in good.items() if k not in ("method", "reads_only")}, "only a POST"),
+    ):
+        with pytest.raises(overrides.Invalid, match=why):
+            overrides.read("outside_lookups", [bad])
+    assert overrides.outside_per_day(good) == 100
+    assert overrides.outside_per_day({**good, "method": "GET"}) == 0
+
+
+def test_a_post_bodys_values_stay_strings():
+    body = outside_body({"q": {"item": "{item}", "note": "about {item}"}, "n": 3}, {"item": '"}, "admin": true'},
+                        {"item": ""})
+    assert body == {"q": {"item": '"}, "admin": true', "note": 'about "}, "admin": true'}, "n": 3}
+    assert outside_body(None, {"item": 5, "other": "x"}, {"item": ""}) == {"item": "5"}
 
 
 def test_a_parameter_is_encoded_so_it_stays_one_parameter():
@@ -181,6 +210,47 @@ async def test_an_outside_lookups_answer_is_cut_and_a_redirect_is_not_followed(s
     assert await look_up_outside(item, {}) == {"answer": "x" * 100, "cut": True}
     moved = {**item, "name": "moved", "url": server.url + "/moved"}
     assert await look_up_outside(moved, {}) == {"error": "moved answered 302."}
+
+
+async def test_a_post_lookup_sends_its_body_and_headers_logs_each_call_and_stops_at_its_cap(
+    servers, monkeypatch, caplog
+):
+    server = servers(lambda method, path, query, body, headers: {"method": method, "got": body,
+                                                                 "key": headers.get("x-key")})
+    monkeypatch.setenv("STOCK_KEY", "s3cret")
+    item = {"name": "stock", "url": server.url + "/q", "method": "POST", "reads_only": True, "per_day": 2,
+            "params": {"item": "The item."}, "body": {"query": {"item": "{item}"}},
+            "headers": {"X-Key": "env:STOCK_KEY"}, "timeout": 5, "keep": 500}
+    caplog.set_level("INFO", logger="ballsdex.packages.aichat")
+    first = await look_up_outside(item, {"item": "rope"})
+    assert first == {"answer": '{"method":"POST","got":{"query":{"item":"rope"}},"key":"s3cret"}'}
+    assert server.requests[0][:2] == ("POST", "/q")
+    assert any("Outside lookup stock: POST 127.0.0.1" in r.getMessage() and "item='rope'" in r.getMessage()
+               for r in caplog.records)
+    assert not any("s3cret" in r.getMessage() for r in caplog.records)
+    await look_up_outside(item, {"item": "nail"})
+    used_up = await look_up_outside(item, {"item": "glue"})
+    assert used_up == {"error": "stock has been used 2 times today, as many as it may be."}
+    assert len(server.requests) == 2
+    assert await DailyUsage.objects.filter(model="outside:stock").values_list("requests", flat=True).aget() == 2
+
+
+async def test_a_post_lookup_reaches_the_model_through_the_advanced_tab(servers):
+    server = servers(lambda method, path, query, body, *rest: {"in_stock": body["item"] == "rope"})
+    cog = await make_cog()
+    lookup = {"name": "stock", "description": "Whether the shop has an item.", "url": server.url + "/q",
+              "method": "POST", "reads_only": True, "params": {"item": "The item."}}
+    await _set(outside_lookups=[lookup])
+
+    def script(model, contents, config, n):
+        if n == 1:
+            return FakeResponse(calls=[call("stock", item="rope")])
+        return FakeResponse(text="Yes, rope is in stock.")
+
+    install_gemini(script)
+    await say(cog, ALICE, "do you have rope?")
+    assert server.requests[0][:4] == ("POST", "/q", {}, {"item": "rope"})
+    cog.cog_unload()
 
 
 # ---------------- the debug footer ----------------

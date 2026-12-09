@@ -1,16 +1,17 @@
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import timezone as dt_timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Awaitable, Callable
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import aiohttp  # always there: discord.py depends on it
 
-from django.db.models import Count, Max, Q
+from django.db.models import Count, F, Max, Q
 from django.db.models.functions import Length
 from django.utils import timezone
 from google.genai import types
@@ -20,8 +21,11 @@ from bd_models.models import Player as PlayerModel
 from settings.models import settings
 
 from .. import overrides
+from ..addresses import resolve_secret
+from ..models import DailyUsage
 from ..overrides import TOOL_DESCRIPTIONS
 from ..presets import IMAGE, SONG, SPEECH
+from .quota import quota_day
 from .tokens import data_tokens
 
 log = logging.getLogger("ballsdex.packages.aichat")
@@ -699,9 +703,12 @@ _HANDLERS = {
 
 # --- Outside lookups (2.0.0, Advanced) ---
 #
-# Endpoints of the owner's own that the AI may read, each a lookup: GET only, the address as the owner
-# wrote it, and only the parameters they named, filled in after the host and URL-encoded
-# (overrides._check_outside). What comes back is cut to the lookup's `keep` characters.
+# Endpoints of the owner's own that the AI may read, each a lookup, with the address as the owner wrote
+# it (overrides._check_outside). GET fills only the parameters they named, after the host and
+# URL-encoded. POST (2.0.0) keeps its url fixed and puts the parameters in the owner's body template,
+# each one a JSON string, so a value can't add to the body's shape; the owner says the endpoint only
+# reads ("reads_only"), and it has a daily cap. Each call is logged and counted in Daily usage as
+# "outside:<name>". What comes back is cut to the lookup's `keep` characters.
 
 OUTSIDE_MAX_BYTES = 1024 * 1024
 
@@ -725,19 +732,72 @@ def outside_url(template: str, args: dict, params: dict) -> str:
     return overrides.fill(template, **values)
 
 
+def outside_body(template, args: dict, params: dict):
+    """
+    A POST lookup's body: the template with the model's values for its named parameters, each a
+    string inside a JSON string, or {name: value} for each parameter when there's no template.
+    """
+    values = {name: str(args.get(name, "")) for name in params}
+
+    def filled(part):
+        if isinstance(part, str):
+            return overrides.fill(part, **values)
+        if isinstance(part, dict):
+            return {key: filled(value) for key, value in part.items()}
+        if isinstance(part, list):
+            return [filled(value) for value in part]
+        return part
+
+    return values if template is None else filled(template)
+
+
+def _outside_key(name: str) -> str:
+    return f"outside:{name}"
+
+
+async def _outside_spent(name: str) -> int:
+    rows = DailyUsage.objects.filter(date=quota_day(), model=_outside_key(name))
+    return await rows.values_list("requests", flat=True).afirst() or 0
+
+
+async def _count_outside(name: str):
+    row, _ = await DailyUsage.objects.aget_or_create(date=quota_day(), model=_outside_key(name))
+    await DailyUsage.objects.filter(pk=row.pk).aupdate(requests=F("requests") + 1)
+
+
 async def look_up_outside(item: dict, args: dict) -> dict:
-    url = outside_url(item["url"], args, item["params"])
+    name, method, params = item["name"], item.get("method", "GET"), item["params"]
+    per_day = item.get("per_day", 0)
+    try:
+        if per_day and await _outside_spent(name) >= per_day:
+            log.info(f"Outside lookup {name}: its {per_day} a day are used up")
+            return {"error": f"{name} has been used {per_day} times today, as many as it may be."}
+        await _count_outside(name)
+    except Exception as e:
+        # The count is bookkeeping: a database hiccup doesn't stop the lookup.
+        log.warning(f"Couldn't count outside lookup {name}: {e!r}")
+    headers = {key: resolve_secret(value) for key, value in (item.get("headers") or {}).items()}
+    if method == "POST":
+        url, body = item["url"], outside_body(item.get("body"), args, params)
+    else:
+        url, body = outside_url(item["url"], args, params), None
+    sent = ", ".join(f"{key}={str(args.get(key, ''))[:60]!r}" for key in params) or "nothing"
+    where = f"{method} {urlsplit(item['url']).netloc}"
     timeout = aiohttp.ClientTimeout(total=item["timeout"])
+    started = time.monotonic()
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             # No redirects: the address stays the one the owner wrote.
-            async with session.get(url, allow_redirects=False) as response:
+            async with session.request(method, url, json=body, headers=headers, allow_redirects=False) as response:
                 raw = await response.content.read(OUTSIDE_MAX_BYTES)
                 status = response.status
     except (aiohttp.ClientError, TimeoutError) as e:
-        return {"error": f"{item['name']} couldn't be reached ({type(e).__name__})."}
+        log.info(f"Outside lookup {name}: {where} couldn't be reached ({type(e).__name__}); sent {sent}")
+        return {"error": f"{name} couldn't be reached ({type(e).__name__})."}
+    seconds = time.monotonic() - started
+    log.info(f"Outside lookup {name}: {where} answered {status}, {len(raw):,} bytes in {seconds:.1f} s; sent {sent}")
     if not 200 <= status < 300:
-        return {"error": f"{item['name']} answered {status}."}
+        return {"error": f"{name} answered {status}."}
     text = raw.decode("utf-8", errors="replace")
     try:
         text = json.dumps(json.loads(text), ensure_ascii=False, separators=(",", ":"))
