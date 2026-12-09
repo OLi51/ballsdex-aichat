@@ -42,6 +42,7 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 
+from .. import overrides
 from ..presets import COMFYUI, CUSTOM_HTTP, GOOGLE, IMAGE, KIND_CAPABILITIES, OPENAI, ROUND_ROBIN, SONG, SPEECH
 from ..presets import paced
 from .quota import UserCooldown, model_name, quota_day_start
@@ -53,8 +54,9 @@ MEDIA = (IMAGE, SONG, SPEECH)
 
 # Said in place of the file when every step fails and the route has no message of its own.
 FAIL_MESSAGE = "Couldn't make that right now."
-BUSY_MESSAGE = "Too much is being made right now; ask again in a few minutes."
-WORKING_MESSAGE = "-# Working on it…"
+# The defaults; Advanced's Messages and touches can change both.
+BUSY_MESSAGE = overrides.MESSAGES["media_busy"][1]
+WORKING_MESSAGE = overrides.MESSAGES["media_working"][1]
 
 # A prompt with one of these (as the start of a word) is refused, on top of the route's own list.
 BUILT_IN_BLOCKED = (

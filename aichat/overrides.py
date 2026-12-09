@@ -92,6 +92,47 @@ SHORT_DESCRIPTIONS: dict[str, str] = {
     "say_aloud": "Read text aloud as a voice clip, when asked.",
 }
 
+# The bot's own texts (2.0.0, Messages and touches): what it says, by name, as (label, default, help).
+# An emptied one is the default again, since Discord can't send an empty message.
+MESSAGES: dict[str, tuple[str, str, str]] = {
+    "budget_spent": (
+        "When the day's requests are spent",
+        "I've used up my thinking budget for today — I'll be back to my chatty self tomorrow!",
+        "",
+    ),
+    "cooldown": (
+        "/chat, too soon after the last one",
+        "Give me a moment to catch up — try again in {seconds}s.",
+        "{seconds}: how long until they may ask again.",
+    ),
+    "still_working": (
+        "/chat, while their last one is still being answered",
+        "I'm still working on your last message — give me a moment!",
+        "",
+    ),
+    "too_busy": (
+        "/chat, when the waiting list is full",
+        "Lots of people are talking to me right now — try again in a minute or two!",
+        "",
+    ),
+    "not_set_up": (
+        "/chat, when chat is off or has nothing to answer with",
+        "Chat isn't set up on this server yet.",
+        "",
+    ),
+    "no_dms": ("/chat in a DM, when DMs are off", "I don't chat in DMs, only on servers.", ""),
+    "wrong_channel": ("/chat in a channel it doesn't chat in", "I can't chat in this channel.", ""),
+    "server_off": ("/chat on a server where it stays quiet", "I don't chat on this server.", ""),
+    "say_something": ("/chat with nothing to answer", "Say something and I'll answer!", ""),
+    "forgotten": ("/forget", "Alright, clean slate!", ""),
+    "media_working": ("While a picture, song or speech is made", "-# Working on it…", ""),
+    "media_busy": (
+        "When too much is being made",
+        "Too much is being made right now; ask again in a few minutes.",
+        "",
+    ),
+}
+
 # The kinds an item can be: how the admin page shows it and how a value is read.
 TEXT = "text"  # several lines
 LINE = "line"  # one line
@@ -121,6 +162,7 @@ GROUPS = (
     "Back-off and pacing",
     "Thinking",
     "Replies",
+    "Messages and touches",
     "Records",
     "Debug",
     "Outside lookups",
@@ -311,6 +353,70 @@ def _knobs() -> list[Knob]:
             'template, "reads_only": true, and "per_day" (100 by default).',
         ),
     ]
+    return knobs + _touches()
+
+
+def _touches() -> list[Knob]:
+    """Messages and touches (2.0.0): the bot's texts, and small things about how it answers."""
+    group = "Messages and touches"
+    knobs = [
+        Knob(f"text.{name}", group, label, default, LINE, help or "Empty: the default.")
+        for name, (label, default, help) in MESSAGES.items()
+    ]
+    knobs += [
+        Knob(
+            "cooldown_reaction",
+            group,
+            "Reaction to a message that came too soon",
+            "⏳",
+            LINE,
+            "An emoji, put on a mention, reply or DM that came within the cooldown or that the full waiting "
+            "list turned away. Empty: none.",
+        ),
+        Knob(
+            "working_reaction",
+            group,
+            "Reaction while answering",
+            "",
+            LINE,
+            "An emoji, such as 💭, put on the mention, reply or DM being answered and taken off after. Empty: none.",
+        ),
+        Knob("typing", group, "Show typing… while answering a mention, reply or DM", True, BOOL),
+        Knob(
+            "reply_as_reply",
+            group,
+            "Answer as a reply to the message",
+            False,
+            BOOL,
+            "A mention, reply or DM is answered as a Discord reply to it, without a ping. /chat answers its "
+            "command anyway.",
+        ),
+        Knob(
+            "media_spoiler",
+            group,
+            "Post pictures, songs and speech as spoilers",
+            False,
+            BOOL,
+            "Each file stays hidden until someone clicks it.",
+        ),
+        Knob(
+            "servers_off",
+            group,
+            "Servers where it stays quiet",
+            "",
+            LINE,
+            "Server IDs separated by semicolons. Mentions and replies there are left alone, and /chat says so.",
+        ),
+        Knob(
+            "personality_by_server",
+            group,
+            "Personality by server",
+            {},
+            JSON,
+            "A server ID and the personality used there instead of the Conversation tab's: "
+            '{"123456789012345678": "Speak like a pirate."}',
+        ),
+    ]
     return knobs
 
 
@@ -437,6 +543,22 @@ def channel_ids(text: str) -> set[int]:
     return {int(part) for part in re.split(r"[;,\s]+", text or "") if part.isdigit()}
 
 
+def message(name: str, **values: Any) -> str:
+    """One of the bot's texts (MESSAGES): the owner's, or the default when theirs is empty."""
+    return fill(value(f"text.{name}").strip() or DEFAULTS[f"text.{name}"], **values)
+
+
+def server_off(guild_id: int | None) -> bool:
+    """Whether the server is one where the bot stays quiet (Messages and touches)."""
+    return guild_id is not None and guild_id in channel_ids(value("servers_off"))
+
+
+def personality_for(config: Any, guild_id: int | None) -> str:
+    """The personality for a turn: the server's own (Personality by server), or the Conversation tab's."""
+    own = get(config, "personality_by_server").get(str(guild_id)) if guild_id is not None else None
+    return own if own and own.strip() else getattr(config, "personality", "")
+
+
 # --- Outside lookups (GET) ---
 
 OUTSIDE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
@@ -549,7 +671,18 @@ def _check_effort(efforts: dict):
             raise Invalid("Give minimal, low, medium and high each a word, such as none or low.")
 
 
-_CHECKS = {"outside_lookups": _check_outside, "thinking_levels": _check_levels, "reasoning_effort": _check_effort}
+def _check_by_server(personalities: dict):
+    for server, text in personalities.items():
+        if not str(server).isdigit() or not isinstance(text, str):
+            raise Invalid('Give each server ID a personality: {"123456789012345678": "Speak like a pirate."}')
+
+
+_CHECKS = {
+    "outside_lookups": _check_outside,
+    "thinking_levels": _check_levels,
+    "reasoning_effort": _check_effort,
+    "personality_by_server": _check_by_server,
+}
 
 
 def outside_lookups() -> list[dict]:

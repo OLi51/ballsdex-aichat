@@ -599,6 +599,21 @@ counts from the bot's next turn, without a restart; a value that can't be used f
 default, with a warning in the log. Only changed values are stored.
 
 - **Debug footer**: in the channels listed, each reply ends with `-# model · seconds`.
+- **Messages and touches**:
+  - **The bot's texts**, each one editable: the daily-budget line, `/chat`'s refusals (too soon,
+    still answering, waiting list full, not set up, DMs off, wrong channel, a quiet server, nothing
+    said), `/forget`'s answer, and the media lines ("Working on it…", too much being made). An emptied
+    text is the default again.
+  - **Reactions**: the one put on a message that came too soon (⏳; empty for none), and one put on
+    the message being answered while the bot works (none by default; 💭, say), taken off after.
+  - **Show typing…** while answering a mention, reply or DM (on).
+  - **Answer as a reply to the message** (off): the answer to a mention, reply or DM is a Discord
+    reply to it, without a ping.
+  - **Post pictures, songs and speech as spoilers** (off).
+  - **Servers where it stays quiet**: server IDs; mentions and replies there are left alone, and
+    `/chat` says so.
+  - **Personality by server**: `{"server ID": "personality"}`, used on that server instead of the
+    Conversation tab's.
 - **Outside lookups**: endpoints of your own the AI may read, each a lookup. A JSON list;
   each item has a `name`, a `description` (how the AI knows when to use it), a `url` whose host is
   fixed (parameters go after it), the `params` the AI may fill in, a `timeout` (1–60 s, 10 by

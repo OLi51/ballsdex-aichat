@@ -168,7 +168,7 @@ async def test_each_failure_in_a_row_sets_the_model_aside_for_longer_until_it_an
         with pytest.raises(ChainFailedError):
             await run_chat(api_key="k", models=["a"], system_prompt="", history=_hi(), discord_id=1, limiters=limiters)
         left = limiter._aside_until - time.monotonic()
-        assert expected - 5 < left <= expected
+        assert expected - 5 < left <= expected + 1e-6  # monotonic() differences round either way
 
     install_gemini(lambda *a: FakeResponse(text="back"))
     await run_chat(api_key="k", models=["a"], system_prompt="", history=_hi(), discord_id=1, limiters=limiters)

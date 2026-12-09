@@ -26,9 +26,7 @@ from .decide import Decider
 from .gemini_queue import GeminiQueue, ModelLimiters, QueueFullError, TurnStats
 from .local import WARM_UP_SECONDS, LocalBusyError, LocalClient, LocalLimitError, LocalLine
 from .media import (
-    BUSY_MESSAGE,
     FAIL_MESSAGE,
-    WORKING_MESSAGE,
     MediaDesk,
     MediaJob,
     MediaOutcome,
@@ -54,9 +52,8 @@ STOCK_ABOUT_DEFAULT = "Collect countryballs on Discord, exchange them and battle
 # Shown when the owner's daily request budget is spent. Deliberately warm and specific about
 # *when* it comes back, because the alternative — the generic 429 line, over and over for hours —
 # reads as the bot being broken rather than resting.
-BUDGET_SPENT_REPLY = (
-    "I've used up my thinking budget for today — I'll be back to my chatty self tomorrow!"
-)
+# (2.0.0: each of the bot's texts can be changed in Advanced, Messages and touches; these are the defaults.)
+BUDGET_SPENT_REPLY = overrides.MESSAGES["budget_spent"][1]
 
 # Reacting costs no API quota and doesn't add a message to the channel, so a user who is going too
 # fast still gets told, without the throttle itself becoming the spam. The same reaction answers a
@@ -64,7 +61,7 @@ BUDGET_SPENT_REPLY = (
 COOLDOWN_REACTION = "⏳"
 
 # /chat's answer when the waiting-list door is shut (see AIChat._admit).
-TOO_BUSY_REPLY = "Lots of people are talking to me right now — try again in a minute or two!"
+TOO_BUSY_REPLY = overrides.MESSAGES["too_busy"][1]
 
 # The reply is free-form generated text, and the bot sets no restrictive allowed_mentions default,
 # so a reply containing a user, role or @everyone mention would actually ping it — and a user can
@@ -640,9 +637,9 @@ class AIChat(commands.Cog):
         retry_after = self.cooldown.retry_after(user_id)
         if retry_after > 0:
             # Rounded up, so "1s" never means "actually still 0.4s away, try again".
-            return f"Give me a moment to catch up — try again in {math.ceil(retry_after)}s."
+            return overrides.message("cooldown", seconds=math.ceil(retry_after))
         if user_id in self._active:
-            return "I'm still working on your last message — give me a moment!"
+            return overrides.message("still_working")
         if not self._door_open(config, route):
             google = next((lane for lane in route.lanes if lane.provider.google), None)
             if google is None:
@@ -650,7 +647,7 @@ class AIChat(commands.Cog):
             else:
                 turns = self.queue(google.name).turns_ahead
                 log.info(f"Waiting list full: about {self._wait(config, google):.0f}s for {turns} turns ahead")
-            return TOO_BUSY_REPLY
+            return overrides.message("too_busy")
         self.cooldown.stamp(user_id)
         self._active.add(user_id)
         return None
@@ -846,7 +843,9 @@ class AIChat(commands.Cog):
         always, asked = await _facts()
         common = dict(
             models=chain,
-            system_prompt=_build_system_prompt(config.personality, speaker=turn.author_name, facts=always),
+            system_prompt=_build_system_prompt(
+                overrides.personality_for(config, turn.guild_id), speaker=turn.author_name, facts=always
+            ),
             facts=asked,
             step_settings=lane.step_settings,
             reply_tokens=overrides.reply_tokens(config),
@@ -942,7 +941,7 @@ class AIChat(commands.Cog):
             async with typing():
                 reply, attachment_path = await self._answer(config, route, turn)
         except BudgetExhaustedError:
-            reply = BUDGET_SPENT_REPLY
+            reply = overrides.message("budget_spent")
         except (QueueFullError, LocalBusyError) as e:
             reply = str(e)
         except Exception as e:
@@ -1004,7 +1003,7 @@ class AIChat(commands.Cog):
             working = None
             if route.working_message:
                 with contextlib.suppress(discord.HTTPException):
-                    working = await send(WORKING_MESSAGE, allowed_mentions=NO_PINGS)
+                    working = await send(overrides.message("media_working"), allowed_mentions=NO_PINGS)
             with contextlib.suppress(Exception):
                 await self.budget.refresh()
             outcome = await self.media.produce(
@@ -1015,7 +1014,10 @@ class AIChat(commands.Cog):
                 daily_stop_percent=config.daily_stop_percent,
             )
             if outcome.file is not None:
-                file = discord.File(io.BytesIO(outcome.file.data), filename=outcome.file.filename)
+                filename = outcome.file.filename
+                if overrides.value("media_spoiler"):
+                    filename = f"SPOILER_{filename}"
+                file = discord.File(io.BytesIO(outcome.file.data), filename=filename)
                 if working is not None:
                     await working.edit(content=None, attachments=[file])
                     message = working
@@ -1023,7 +1025,7 @@ class AIChat(commands.Cog):
                     message = await send(file=file, allowed_mentions=NO_PINGS)
                 posted = True
             else:
-                text = BUSY_MESSAGE if outcome.busy else (route.fail_message or FAIL_MESSAGE)
+                text = overrides.message("media_busy") if outcome.busy else (route.fail_message or FAIL_MESSAGE)
                 if working is not None:
                     await working.edit(content=text)
                     message = working
@@ -1138,13 +1140,18 @@ class AIChat(commands.Cog):
         # bot ignores must neither get a reaction nor use up the person's cooldown.
         if not is_dm and config.allowed_channels and message.channel.id not in config.allowed_channels:
             return
+        if not is_dm and overrides.server_off(message.guild.id):
+            return
 
         if self._admit(config, route, message.author.id) is not None:
+            reaction = overrides.value("cooldown_reaction").strip()
             try:
-                await message.add_reaction(COOLDOWN_REACTION)
-            except discord.HTTPException:
-                # Missing Add Reactions, or the message vanished. The throttle still applied, and
-                # failing to signal it is not worth a log line on every rate-limited message.
+                if reaction:
+                    await message.add_reaction(reaction)
+            except (discord.HTTPException, TypeError):
+                # Missing Add Reactions, the message vanished, or not an emoji Discord knows. The
+                # throttle still applied, and failing to signal it is not worth a log line on every
+                # rate-limited message.
                 pass
             return
 
@@ -1162,10 +1169,22 @@ class AIChat(commands.Cog):
             way_in=way_in, guild_id=message.guild.id if message.guild else None,
             can_manage=not is_dm and _can_manage(message.channel, message.author),
         )
+        send = message.channel.send
+        if overrides.value("reply_as_reply"):
+            # fail_if_not_exists=False: a message deleted meanwhile still gets its answer, as a plain one.
+            send = functools.partial(send, reference=message.to_reference(fail_if_not_exists=False))
+        typing = message.channel.typing if overrides.value("typing") else contextlib.nullcontext
+        working = overrides.value("working_reaction").strip()
+        if working:
+            with contextlib.suppress(discord.HTTPException, TypeError):
+                await message.add_reaction(working)
         try:
-            await self._converse(config, route, turn, message.channel.send, message.channel.typing)
+            await self._converse(config, route, turn, send, typing)
         finally:
             self._release(message.author.id)
+            if working and self.bot.user:
+                with contextlib.suppress(discord.HTTPException, TypeError):
+                    await message.remove_reaction(working, self.bot.user)
 
     @app_commands.command(name="chat")
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -1189,7 +1208,7 @@ class AIChat(commands.Cog):
 
         got = await self._get_settings()
         if not got:
-            await refuse("Chat isn't set up on this server yet.")
+            await refuse(overrides.message("not_set_up"))
             return
         config, route = got
 
@@ -1197,10 +1216,13 @@ class AIChat(commands.Cog):
         # `guild` is None there too, and that must not count as a DM that skips the whitelist.
         is_dm = interaction.guild_id is None
         if is_dm and config.dm_mode == AIChatSettings.DMs.OFF:
-            await refuse("I don't chat in DMs, only on servers.")
+            await refuse(overrides.message("no_dms"))
             return
         if not is_dm and config.allowed_channels and interaction.channel_id not in config.allowed_channels:
-            await refuse("I can't chat in this channel.")
+            await refuse(overrides.message("wrong_channel"))
+            return
+        if not is_dm and overrides.server_off(interaction.guild_id):
+            await refuse(overrides.message("server_off"))
             return
 
         guild = interaction.guild
@@ -1217,7 +1239,7 @@ class AIChat(commands.Cog):
             channel_name=lambda i: getattr(guild.get_channel(i) if guild else None, "name", None),
         )
         if not text:
-            await refuse("Say something and I'll answer!")
+            await refuse(overrides.message("say_something"))
             return
 
         refusal = self._admit(config, route, interaction.user.id)
@@ -1246,4 +1268,5 @@ class AIChat(commands.Cog):
         Clear the bot's memory of this channel's conversation.
         """
         await ChatMessage.objects.filter(channel_id=interaction.channel_id).adelete()
-        await interaction.response.send_message("Alright, clean slate!", ephemeral=True)
+        overrides.use(await AIChatSettings.objects.afirst())
+        await interaction.response.send_message(overrides.message("forgotten"), ephemeral=True)

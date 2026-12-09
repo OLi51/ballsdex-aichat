@@ -351,6 +351,12 @@ class FakeMessage:
     async def add_reaction(self, emoji):
         self.reactions.append(emoji)
 
+    async def remove_reaction(self, emoji, member):
+        self.reactions.remove(emoji)
+
+    def to_reference(self, fail_if_not_exists=True):
+        return SimpleNamespace(message=self, fail_if_not_exists=fail_if_not_exists)
+
 
 class FakeInteraction:
     """Records the response/followup sequence exactly as the cog issues it."""
