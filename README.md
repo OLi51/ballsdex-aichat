@@ -1,21 +1,25 @@
 # ballsdex-aichat
 
 A chat companion for [Ballsdex](https://github.com/Ballsdex-Team/BallsDex-DiscordBot) v3, powered by
-Google's Gemini API, a model on your own machine, or both. Mention the bot or DM it to talk, or use `/chat`. It's not a dumb chatbot — it can
-look up the player's own collection (and, if you allow it, collectible stats, search, and artwork)
-through function calling, so it answers from your bot's real data instead of making things up.
+Google's Gemini API, a model on your own machine, or both. Mention the bot, reply to it, DM it, or
+use `/chat`. It's not a dumb chatbot — it can look up the player's own collection (and, if you allow
+it, collectible stats, search, and artwork) through function calling, so it answers from your bot's
+real data instead of making things up. With an image, music or speech server on your machine it can
+also make pictures, songs and speech when someone asks.
 
 ## Features
 
-- **Talk naturally** — mention the bot, DM it, or run `/chat`. `/forget` clears a channel's memory.
-  The AI knows who it's answering in a busy channel, and its replies **never ping anyone**: a
-  mention in a reply shows as a name but notifies no one, and `@everyone`/`@here` do nothing.
+- **Four ways in** — mention the bot, reply to one of its messages (no ping needed), DM it, or run
+  `/chat`. `/forget` clears a channel's memory. The AI knows who it's answering in a busy channel,
+  and its replies **never ping anyone**: a mention in a reply shows as a name but notifies no one,
+  and `@everyone`/`@here` do nothing.
 - **Knows your bot** — the bot's name and collectible name (and your `/about` description, if you've
   customized it) are baked into every request, so the AI stays in character as *your* bot.
 - **Knows how your bot works** — your bot's own slash commands, with Discord's descriptions, are a
-  lookup it can always use (staff commands are left out), and the `facts` box holds whatever else it
-  should know: how your currency is earned, server rules, this week's event. Without them a model
-  guesses, and gets it wrong.
+  lookup it can use (staff commands are left out), and **facts** hold whatever else it should know:
+  how your currency is earned, server rules, this week's event. Each fact is sent with every
+  message, or kept as a lookup the AI opens when a question needs it. Without them a model guesses,
+  and gets it wrong.
 - **Reads live game data** — the speaker's own collection is always available (it can never read
   anyone else's), at two levels of detail the AI picks between:
   - *Overview* — one entry per kind of collectible, with how many copies, rarity, attack/health and
@@ -27,42 +31,46 @@ through function calling, so it answers from your bot's real data instead of mak
   Either can be ranked by whatever the question calls for (rarest, most owned, strongest, best
   roll, most recent…) and filtered by name, specials-only or favorites-only — so "what's my
   rarest?", "what do I have most of?" and "what's my best-rolled one?" are all answered from real
-  data. Collectible stats/search and artwork are separate, **off-by-default** tools so rare or
+  data. Collectible stats/search and artwork are separate, **off-by-default** lookups so rare or
   unreleased collectibles can't be leaked; even when enabled, only released collectibles show.
+  Every lookup only reads: the AI can never give, trade or change anything.
 - **Knows your events** — optionally (off by default), it can list your special events, each marked
   active or not, so "what's on right now?" and "did I miss that one?" both get real answers. Hidden
   events are never included.
 - **Currency-aware** — if you've configured a currency, it can tell the speaker their balance in
-  your currency's own name. If you haven't (most instances), the tool isn't offered at all — no
-  setup, no stray mentions of a currency your game doesn't have.
+  your currency's own name. If you haven't (most instances), the lookup isn't offered at all.
+- **Any model, in any order** — chat, pictures, songs and speech each have a **route**: an ordered
+  list of steps, each a provider and a model with its own limits. Providers are Google AI Studio,
+  any OpenAI-compatible server or gateway (Ollama, LM Studio, llama.cpp, vLLM, OpenRouter), ComfyUI,
+  or an HTTP endpoint of your own. Presets fill a route in one click: *Gemini* or *Gemma* on
+  Google's free tier, *Local only*, or *Cloud first* (Google, then your own model). See
+  [Routing](#routing).
+- **Pictures, songs and speech (optional, off by default)** — asked for in chat, through any of the
+  four ways in; the file follows the reply. *Find* sees a ComfyUI, Kokoro or LocalAI server already
+  running on your machine and sets it up in one click. See
+  [Pictures, songs and speech](#pictures-songs-and-speech-off-by-default).
 - **Lookup planning (optional, off by default)** — Google's Gemini Decision 1, which has its own free
   quota, can pick the lookup a message needs before the chat model runs, so a balance or collection
   question takes one chat request instead of two. See [Lookup planning](#lookup-planning-off-by-default).
-- **Local models (optional, off by default)** — a model on your own machine, through Ollama,
-  LM Studio, llama.cpp or vLLM, can answer whatever Google can't (a spent quota, an error, a long
-  line), or answer first and leave Google the overflow, or answer everything with no Google key at
-  all. Hosted gateways such as OpenRouter work too. See [Local models](#local-models-off-by-default).
 - **Optional web search** — off by default; when on, uses Gemini's built-in Google Search grounding to
   answer with current information.
-- **Two built-in profiles** — *Gemini* (Flash-Lite: the best replies, about 950 requests a day) and
-  *Gemma* (Gemma 4: about 27,000 requests a day, slower, for busy bots). Each profile is two models
-  sharing the work: every turn goes to whichever has room first, and every cap is set just under
-  Google's free tier. *Custom* keeps your own models and rate. See [Profiles](#profiles).
-- **Always-on model fallback** — if a model hits its quota, errors, or can't be reached, the next one
-  is used automatically, so the bot keeps working. (A rejected API key stops right there instead —
-  every model would reject it the same way.) A model that has spent its daily quota is remembered
-  and skipped to the back of the queue until it resets, rather than being retried into a rejection
-  every turn.
-- **Built for shared keys** — every Gemini call goes through a rate-limited queue, so one API key used
+- **Always-on fallback** — if a step hits its quota, errors, or can't be reached, the next one
+  answers, so the bot keeps working. A step that keeps failing is set aside for longer each time,
+  and one that has spent its daily quota is tried last until the quota resets.
+- **Built for shared keys** — every Google call goes through a rate-limited queue, so one API key used
   across multiple servers never bursts past its quota. Requests wait their turn instead of dropping.
 - **Quota protection** — request and token pacing per model, a waiting-list door that turns new
-  messages away when the line is too long, one per-user cooldown shared by `/chat` and mentions, a
-  daily stop per model, and an optional daily request budget that makes the bot bow out gracefully
-  rather than start failing. See [Quota protection](#quota-protection).
-- **Says what it did** — every turn writes one log line: the model that answered, the ones that
-  failed before it and why, the lookups, tokens and time. Stored replies keep the model that wrote
-  them. See [The log](#the-log).
-- **Free to run** — designed around Google AI Studio's permanent free tier (no credit card).
+  messages away when the line is too long, one per-user cooldown for every way in, a daily stop per
+  model, and an optional daily request limit that makes the bot bow out gracefully rather than
+  start failing. See [Quota protection](#quota-protection).
+- **One settings page** — *Setup* until something works, then an *Overview* of what the bot is
+  doing (each route's state, each provider's last answer and error, which ways in work, today's
+  usage, the last 50 turns) and a tab for each part. Every built-in number and text is in
+  *Advanced*, to fiddle with. See [The settings page](#the-settings-page).
+- **Says what it did** — every turn writes one log line and one record: the model that answered,
+  the ones that failed before it and why, the lookups, tokens and time. See [The log](#the-log).
+- **Free to run** — designed around Google AI Studio's permanent free tier (no credit card), or
+  your own hardware.
 
 ## Installation
 
@@ -70,7 +78,7 @@ Add this to your instance's `config/extra.toml`:
 
 ```toml
 [[ballsdex.packages]]
-location = "git+https://github.com/OLi51/ballsdex-aichat.git@1.9.0"
+location = "git+https://github.com/OLi51/ballsdex-aichat.git@2.0.0"
 path = "aichat"
 enabled = true
 ```
@@ -95,6 +103,19 @@ docker compose down && docker compose up -d
 If you forget to bump the version in `extra.toml`, nothing changes — the pinned tag is what gets
 installed. Check the [releases page](https://github.com/OLi51/ballsdex-aichat/releases) for what's
 new; anything that needs a settings change or a migration is called out in the release notes.
+
+**2.0.0 replaces the settings with one page** (see [The settings page](#the-settings-page)). Its
+migrations move a 1.x setup onto providers, routes and steps, so the bot answers as it did:
+
+- the API key becomes a provider named `google`, and the profile the Chat route's preset (Gemini or
+  Gemma; Custom keeps your models and rate);
+- a local model becomes a provider named `local` and a step: Fallback becomes *Cloud first*, First
+  a Custom route with the local step first, and a local model with no key *Local only*;
+- `facts` becomes one fact, sent with every message.
+
+Two things change on their own: the bot now answers a reply to one of its messages without a ping,
+and plain DMs work without editing Ballsdex (see [Direct messages](#direct-messages)). Both can be
+switched off on the Conversation tab. Pictures, songs and speech stay off until you turn them on.
 
 **1.9.0** came out of the first test on a live bot. Its migration adds `facts` (empty) and a `model`
 column on stored replies, so nothing changes until you fill `facts` in. Each turn now writes a log
@@ -132,102 +153,214 @@ so two distributions don't both claim the same files.
 
 ## Setup
 
-1. Get a free Google AI Studio API key at <https://aistudio.google.com/apikey> — no credit card
-   required, just a Google account.
-2. In the admin panel, open **AI chat settings**, paste the key into `api_key`, and tick `enabled`.
-   (Or skip the key and run a model of your own: see [Local models](#local-models-off-by-default).)
-3. Optionally edit `personality` to give the bot a voice. You do **not** need to tell it its own name
-   or what's collected — that's injected automatically from your core settings. Just describe the
-   personality.
-4. Optionally fill in `facts` with what the bot should know about your game and server: how the
-   currency is earned, what the main commands are for, rules, current events. It's sent with every
-   message, so keep it to a short paragraph or list (2,000 characters at most).
-5. Optionally restrict it to specific **server** channels with `allowed_channel_ids` (DMs are never
-   restricted by that list — see below).
+1. In the admin panel, open **AI chat settings**. Until something works, the page opens on
+   **Setup**.
+2. Pick a way to answer chat (the other can be added later, on Providers):
+   - **Google AI Studio**: get a free key at <https://aistudio.google.com/apikey> (no credit card,
+     just a Google account), paste it and press **Check**. The key is kept only if it works, and
+     Check lists the models it reaches. Instead of the key itself you can write `env:NAME` or
+     `file:/path`, and aichat reads it from that environment variable or file each time.
+   - **A server of your own**: type its address, such as `host.docker.internal:11434` for Ollama
+     on the machine the bot's Docker containers run on, and press **Find models**. See
+     [Local models](#local-models).
+3. Press a **starting preset**: Gemma (free), Gemini (free), Local only or Cloud first. It fills the
+   Chat route's steps from the providers you have.
+4. Tick **aichat is on** in the bar at the top, and **Save**.
+5. Optionally, on **Conversation**: give the bot a voice in **Personality** (you do **not** need to
+   tell it its own name or what's collected; that's added from your core settings), add a few
+   **facts**, and limit it to some server channels.
 
-### Direct messages
+## The settings page
 
-`/chat` and `/forget` work in DMs out of the box (they arrive as interactions, which don't need any
-extra intent).
+**AI chat settings** is one page in tabs. The bar at the top is on every tab: the master switch,
+each route's state, and the one **Save** for everything.
 
-Free-text DM chat — just messaging the bot without a command, like old Shapes bots — additionally
-requires the bot to receive DM message events, which **stock Ballsdex does not enable**. To turn it on,
-add `dm_messages=True` to the `discord.Intents(...)` call in `ballsdex/core/bot.py`, then rebuild. Note
-that's a core edit outside this package, and a `git pull` of Ballsdex may revert it.
+| Tab | What's there |
+|---|---|
+| Setup | Shown until a chat step exists, a check has passed or a turn has been answered. *Show every tab* skips it. |
+| Overview | Read only. Each route (on, off or failing, and why); each provider's last check, last answer, last error, whether it's set aside and until when, and for a server of your own whether its model is loaded now; the ways in as they work right now (`/chat` synced with Discord, mentions, replies, plain DMs received or not); today's usage per model; the last 50 turns. |
+| Providers | The endpoints aichat talks to, each with a **Check** button. See [Providers](#providers). |
+| Routing | One panel per capability: Chat, Image, Song, Speech. See [Routing](#routing). |
+| Conversation | Personality, facts, history, reply length, mentions, replies, DMs, allowed channels. |
+| Lookups | Which lookups the AI may use; lookup planning; small-context mode; rounds and rows. |
+| Limits | The cooldown, the waiting-list door, the daily request limit, back-off, headroom and the daily stop. See [Quota protection](#quota-protection). |
+| Advanced | Every built-in number and text; outside lookups; a debug footer; export and import. See [Advanced](#advanced). |
 
-### Profiles
+A tab with a mistake on it opens by itself after a Save. **A saved key is never shown again**: the
+box shows only its last four characters. Leave it empty to keep the key, type a new one to replace
+it, or tick *Remove*. A key written as an `env:` or `file:` reference is shown as written.
 
-Pick one in the admin panel's `profile` field. Google's free tier meters every model separately, per
-minute and per day, so each built-in profile is **two models that share the work**: a turn goes to
-the first model in the list unless it's busy and the other has room sooner, and a whole turn stays
-on one model. The first model is the better one; the second is there for overflow, and for when the
-first has run out for the day.
+### Providers
 
-- **Gemini** (default): `gemini-3.5-flash-lite`, then `gemini-3.1-flash-lite`. The best replies.
-  The limit that matters is requests per day: 500 per model on the free tier, about **950 a day**
-  between the two after aichat's safety margin. A reply that looks something up costs 2 requests,
-  so think of it as a few hundred conversations a day.
-- **Gemma**: `gemma-4-26b-a4b-it`, then `gemma-4-31b-it`. For busy bots: 14,400 requests per model
-  per day, about **27,000 a day** between the two. Slower, and the free tier allows only 16K input
-  tokens a minute per model, and every lookup re-sends the whole conversation. So this profile sends
-  less: a shorter memory, shorter lists, at most 3 requests per reply, and it waits for the token
-  allowance to refill rather than failing. Gemma 4 thinks before every answer unless told not to, so
-  aichat asks it for the least thinking it allows. Measured on Gemma 4's own tokenizer, a plain chat
-  reply costs 1,600 to 2,500 input tokens and the heaviest (two big lookups, then the answer) 9,000
-  to 12,000, so each Gemma model manages at least one reply a minute at worst and five to eight
-  plain ones.
-- **Custom**: your own `model`, `fallback_models` and `requests_per_minute` (in the *Custom
-  profile* section), with no token pacing, daily stop or history budget: how 1.5.1 worked. For a
-  paid key, or models the built-in profiles don't cover.
+A provider is one endpoint. Add one in the empty row at the bottom and Save.
 
-Every cap, per profile. Google's own free-tier limits are in brackets.
+| Kind | For | Address |
+|---|---|---|
+| Google AI Studio | chat, pictures, speech, songs (whatever your key reaches) | fixed |
+| OpenAI-compatible | chat, pictures, speech: Ollama, LM Studio, llama.cpp, vLLM, LocalAI, Kokoro, or a gateway such as OpenRouter | the `/v1` address |
+| ComfyUI | pictures, songs, speech, through a workflow | such as `http://host.docker.internal:8188` |
+| Custom HTTP | pictures, songs, speech from any endpoint that makes a file | the URL, which may hold `{prompt}` |
 
-| | Gemini | Gemma | Custom |
-|---|---|---|---|
-| Models | 3.5 Flash-Lite, 3.1 Flash-Lite | Gemma 4 26B A4B, Gemma 4 31B | yours |
-| Requests a minute, per model | 12 (15) | 27 (30) | `requests_per_minute` |
-| Input tokens a minute, per model | 200K (250K) | 14K (16K) | not paced |
-| Largest single request | 200K | 12K | no cap |
-| Requests a day, per model | stops at 475 (500) | stops at 13,680 (14,400) | `daily_request_budget` only |
-| Conversation memory sent | `max_history`, at most ~8K tokens | `max_history`, at most ~1.5K tokens | `max_history` |
-| Requests per reply | up to 5 | up to 3 | up to 5 |
-| List lengths (default / most) | 25 / 100 | 10 / 30 | 25 / 100 |
-| Time allowed per request / per reply | 60 s / 180 s | 45 s / 300 s | 60 s / 180 s |
-| Web search | no (see below) | no | Gemini 2.x and 1.5 only |
+Each has a key (optional for a server of your own), extra headers as JSON (values may be `env:` or
+`file:` references too), a timeout, and how many requests it works on at once (1 suits a single
+graphics card). An OpenAI-compatible provider also has:
 
-The waiting-list door (`max_wait_seconds`), the queue of 30, the per-person cooldown and
-`daily_request_budget` apply to every profile; see [Quota protection](#quota-protection).
+- **Context the server runs, tokens** (4,096): *Check* fills it in from Ollama. Each request is
+  kept a quarter under it, leaving the rest for the reply. See
+  [Context size](#context-size-set-it-on-the-server).
+- **Warm up at start** (on): a one-token request when the bot starts, so the model is loaded before
+  anyone is waiting. Only for a server on this machine or its network (`localhost`,
+  `host.docker.internal`, a private address or a Compose service name); gateways are left alone.
+- **Keep the model loaded**: the server's own default, *N minutes after the last turn* (30), or
+  *always*. Sent with each request as `keep_alive`; a server that refuses the field is asked again
+  without it.
 
-**With Custom**, `model` is the primary and `fallback_models` a semicolon-separated list of backups,
-tried in order on any failure. Copy exact model IDs from Google AI Studio; limits and model IDs
-vary by account and change over time, and Google retires IDs (`gemini-2.5-flash-lite`, for
-instance, is already gone for new projects), so a stale fallback just adds a dead entry.
+A Custom HTTP provider has a method, a body template (with `{prompt}` and the
+[placeholders](#placeholders)), where the file is in the answer (a path such as `data.0.b64_json`),
+and whether that is base64, a URL to fetch, or the whole answer.
+
+**Check** asks the provider what it answers, and shows it beside the row: Google's models (the free
+tier's numbers can't be read from the API, so the published ones are used); an OpenAI-compatible
+server's models and, from Ollama, the context a loaded model runs with, with a warning when that is
+less than the provider is set to; ComfyUI's checkpoints. **Test context** sends a long request and
+says whether the server cut it.
+
+### Routing
+
+Each capability has one route: its steps, a pattern for picking among them, and what to do when
+every step fails.
+
+- **Preset** fills the steps:
+  - **Gemini (free)**: `gemini-3.5-flash-lite`, then `gemini-3.1-flash-lite`. The best replies.
+  - **Gemma (free)**: `gemma-4-26b-a4b-it`, then `gemma-4-31b-it`. Many more requests a day.
+  - **Local only**: the model on your own server.
+  - **Cloud first**: Gemini, then your own model when Google can't answer (a spent quota, an
+    error, a line too long to join).
+  - **Custom**: your own steps. Editing a route's steps makes it Custom; choosing a preset again
+    fills it again.
+
+  Image, Song and Speech have Local only, Cloud first and Custom. Their Cloud first takes Google's
+  media models from the Google provider's last *Check*.
+- **Pattern**:
+  - **Priority**: in order; a step that's full or failing passes the turn to the next.
+  - **Crisscross** (chat): whichever step has room soonest.
+  - **Round-robin**: each turn starts one step further along.
+- **When every step fails** (chat): optionally try the Gemini or Gemma preset's models on the first
+  Google provider, then say the route's **message**, or the built-in one.
+- **Steps**: a provider, a model (from the list *Check* found, or typed), and its limits: requests
+  a minute, input tokens a minute, requests a day (0: none). On a Google step these are Google's
+  published free-tier numbers, shown beside it; aichat keeps the Limits tab's headroom below the
+  per-minute ones and stops at its share of the daily one. On any other step they are used as
+  given. A step's *Settings* hold the rest:
+
+  | Route | Settings |
+  |---|---|
+  | Chat | temperature, top-p, output cap, thinking (auto, as little as it allows, minimal, low, medium, high), stop sequences, safety (Google), largest request in tokens, request timeout |
+  | Image | size, steps, negative prompt, file format, ComfyUI workflow |
+  | Song | longest length (60 s), steps, lyrics allowed, lyrics for an instrumental, file format, ComfyUI workflow |
+  | Speech | voice, speed, longest length (30 s), file format |
+
+  *More settings* takes anything else as JSON; under `"extra"`, fields added to the request body as
+  they are, such as `{"extra": {"min_p": 0.05}}`.
+
+#### Presets in numbers
+
+Google's free tier meters every model separately, per minute and per day, so each free preset is
+**two models that share the work**: a turn goes to the first unless it's busy and the other has
+room sooner, and a whole turn stays on one model. Google's own limits are in brackets.
+
+| | Gemini | Gemma |
+|---|---|---|
+| Requests a minute, per model | 13 (15) | 27 (30) |
+| Input tokens a minute, per model | 225K (250K) | 14.4K (16K) |
+| Largest single request | 225K | 12K |
+| Requests a day, per model | stops at 475 (500) | stops at 13,680 (14,400) |
+| Conversation memory sent | at most 8K tokens | at most 1.5K tokens |
+| Requests per reply | up to 5 | up to 3 |
+| List lengths (default / most) | 25 / 100 | 10 / 30 |
+| Time allowed per request / per reply | 60 s / 180 s | 45 s / 300 s |
+
+- **Gemini**: about **950 requests a day** between the two. A reply that looks something up costs
+  2 requests, so think of it as a few hundred conversations a day.
+- **Gemma**: about **27,000 a day**, slower, and the free tier allows only 16K input tokens a
+  minute per model while every lookup re-sends the whole conversation. So the steps cap each
+  request at 12K, and the turn sends less: a shorter memory, shorter lists, at most 3 requests, and
+  it waits for the token allowance to refill rather than failing. Gemma 4 thinks before every
+  answer unless told not to, so aichat asks it for the least thinking it allows.
+
+Copy model IDs exactly as *Check* lists them. Google retires IDs over time, so a stale step just
+adds a dead entry.
 
 **Web search caveat:** Gemini's Google Search grounding is free only on **Gemini 2.x** models
-(~1,500/day) — *not* on Gemini 3.x. Confirmed empirically against both `gemini-3.1-flash-lite` and
-`gemini-3.5-flash-lite`: plain chat calls succeed, but a grounded call immediately 429s on zero
-search-grounding quota. So with either built-in profile, `allow_web_search` gracefully falls back
-to answering without search. Free web search realistically isn't available alongside the
-high-throughput free models; a Custom profile with a Gemini 2.x model is the way to get it.
+(~1,500/day), *not* on Gemini 3.x: a grounded call 429s on zero search quota. So with either free
+preset, web search falls back to answering without it. A Custom step with a Gemini 2.x model is the
+way to get it.
 
-### Data exposure (off by default)
+### Conversation
 
-These tools are disabled until you turn them on, so a curious user can't coax the AI into leaking things:
+- **Personality**: the bot's voice.
+- **Facts**: one item each, with a title, the text, and when it's sent:
+  - **Always**: with every message. The page shows what the Always facts cost in tokens, and what
+    share of a local model's context that is.
+  - **When asked**: kept as a lookup; the AI sees the titles and opens a fact when a question needs
+    it. Good for longer notes a small model can't carry on every message.
+  - **Off**: kept, not used.
+- **History kept per channel, messages** (12) and **History sent, tokens** (0: worked out from the
+  model's request size).
+- **Reply length**: short, normal or long, which sets the reply's output cap (512, 2,048 or 8,192
+  tokens) and adds no instructions. A step's own output cap wins.
+- **Answer mentions** and **Answer replies to its messages** (both on): a reply to one of aichat's
+  own messages is answered without a ping; a reply to the bot's other messages (spawns, catches) is
+  not. When the reply is to an older message, the AI is shown a short quote of it, so it knows which
+  one is meant.
+- **DMs**: off, `/chat` only, or `/chat` and plain messages (below).
+- **Allowed server channels**: channel IDs separated by semicolons; empty allows any channel the bot
+  can see. DMs aren't limited by it.
 
-- **`allow_stats_lookup`** — look up and search released collectibles' stats (rarity, health, attack,
+#### Direct messages
+
+`/chat` works in DMs out of the box. Plain DM messages need the bot to receive DM message events,
+which **stock Ballsdex doesn't ask Discord for**. With **DMs** on *`/chat` and plain messages* (the
+default), aichat adds that intent itself and reconnects each shard once, ten seconds after it loads;
+nothing in Ballsdex needs editing. The Overview says whether plain DMs arrive. If the bot can't be
+reconnected from a package, the log says so, and the fix is to add `dm_messages=True` to the
+`discord.Intents(...)` call in `ballsdex/core/bot.py` (a core edit a `git pull` may revert), or to
+answer DMs through `/chat` only.
+
+### Lookups
+
+| Lookup | Default |
+|---|---|
+| The speaker's collection and copies | always |
+| The speaker's balance | when your game has a currency |
+| Bot commands | on |
+| Facts marked *When asked* | when there are any |
+| Stats and search (global) | off |
+| Artwork (global) | off |
+| Special events (global) | off |
+| Web search (Google only) | off |
+
+These don't depend on each other: turning on artwork doesn't turn on stats.
+
+#### Data exposure (off by default)
+
+The global lookups are off until you turn them on, so a curious user can't coax the AI into leaking
+things:
+
+- **Stats and search**: look up and search released collectibles' stats (rarity, health, attack,
   capacity).
-- **`allow_artwork`** — fetch and post a released collectible's artwork in chat.
-- **`allow_special_events`** — list your special events (see below).
-- **`allow_web_search`** — let the AI search the web via Gemini's Google Search grounding.
+- **Artwork**: fetch and post a released collectible's artwork in chat.
+- **Special events**: list your special events (see below).
+- **Web search**: let the AI search the web through Gemini's Google Search grounding.
 
-The player's own data — collection, individual copies, and balance — is always available and is
+The player's own data (collection, individual copies, balance) is always available and is
 unaffected by these; it is bound to the speaker's Discord ID, so the AI can never be talked into
-reading someone else's. Even with the tools on, only released (enabled) collectibles are ever
-exposed — never rare, unreleased, or admin-only ones.
+reading someone else's. Even with the lookups on, only released (enabled) collectibles are ever
+exposed, never rare, unreleased or admin-only ones.
 
 #### Special events
 
-With `allow_special_events` on, the AI can list your events — name, emoji, catch phrase, whether
+With **Special events** on, the AI can list your events — name, emoji, catch phrase, whether
 those cards are tradeable, start/end dates, and an `active` flag. `active` uses the *same* window
 core uses to decide what can actually spawn, so it matches what players can really catch; an event
 with no dates counts as permanently active.
@@ -238,28 +371,29 @@ an event never existed. It's also why the toggle defaults to off: a non-hidden e
 but not announced yet would show up. If you stage events in advance, either keep them `hidden` until
 launch (they are *never* listed, toggle or not) or leave this off.
 
-### Lookup planning (off by default)
+#### Lookup planning (off by default)
 
-With **`decide_lookups`** on, each turn first asks Google's **Gemini Decision 1** which lookup the
+With **Lookup planning** on (the Lookups tab), each turn first asks Google's **Gemini Decision 1** which lookup the
 message needs. Decision answers multiple-choice and yes/no questions with a confidence for each, and
 has its own free quota (200 requests and 50K input tokens a minute, 10,000 requests a day), separate
-from the chat models'. aichat acts on an answer only when Decision is at least 85% sure of it:
+from the chat models'. aichat acts on an answer only when Decision is at least as sure of it as the **planning
+threshold** (85%):
 
 - **Nothing to look up** (greetings, small talk, opinions): the chat model gets no lookup tools that
   turn, which makes the request smaller and keeps the model from wandering into one.
-- **The speaker's balance, the events list or the bot's commands**: aichat runs the lookup first and adds the result to
-  the message, so the reply takes one chat request instead of two.
+- **The speaker's balance, the events list or the bot's commands**: aichat runs the lookup first
+  and adds the result to the message, so the reply takes one chat request instead of two.
 - **The speaker's collection or copies**, when no collectible is named and the order, specials-only,
   favourites-only and full-list questions are all settled: the same, with those settings.
-- **Anything else, or anything Decision isn't sure of**: function calling, exactly as with planning
-  off.
+- **Anything else** (a When-asked fact included), **or anything Decision isn't sure of**: function
+  calling, exactly as with planning off.
 
 The tools still go along with a looked-up result, so the model can call another one if the result
-doesn't answer the message. Under Gemma, a long result is cut to fit the request cap.
+doesn't answer the message. On a small model, a long result is cut to fit the request cap.
 
 Decision reads the newest ~1,200 tokens of the conversation, and a request costs about 1,050 input
 tokens, so its per-minute token quota covers about 47 turns a minute. Its requests show in Daily usage as
-`gemini-decision-1` and **don't count against `daily_request_budget`**; aichat paces them to the
+`gemini-decision-1` and **don't count against the daily request limit**; aichat paces them to the
 free tier and stops asking at 9,500 a day. When Decision can't help, the turn goes ahead with
 function calling and nothing is lost but the saving:
 
@@ -280,47 +414,41 @@ rarest?", "show me my whole collection" and "what's my strongest special copy?".
 to function calling: two name a collectible, and on four Decision wasn't sure enough. To see it on
 your own key, run `scripts/live_check.py decide` (see [Development](#development)).
 
-### Local models (off by default)
+### Local models
 
 A model on your own machine can share the work with Google, or do all of it. aichat talks to it
 through the OpenAI-compatible endpoint that [Ollama](https://ollama.com), LM Studio, llama.cpp's
 server and vLLM all offer, with the same lookups, history and caps as Gemini. Its replies cost no
-Google quota, and its requests show in Daily usage as `local:<model>` without counting against
-`daily_request_budget`.
+Google quota, and its requests show in Daily usage as `<provider>:<model>` (for example
+`local:gemma4:e4b`), without counting against the daily request limit.
 
-Set it up under **Local model** in the admin panel:
+Add it on Setup (*Find models*) or Providers (kind *OpenAI-compatible*), then put it in the Chat
+route: the **Local only** or **Cloud first** preset, or a step of your own. With **Priority**, a
+local step first answers whenever it has a free slot and Google takes the overflow; last, it
+answers whatever Google can't.
 
-- `local_mode`:
-  - **Fallback**: Google answers as usual, and the local model answers whatever Google can't: the
-    daily stop or `daily_request_budget` reached, a refused key, an error, or a waiting list too
-    long to join (instead of turning the message away).
-  - **First**: the local model answers whenever it has a free slot. Google takes the messages that
-    arrive while it's busy, and any it fails.
-  - With **no `api_key`**, the local model answers everything, whichever mode is chosen.
-- `local_base_url`: the server's OpenAI-compatible address, ending in `/v1` (see below for Docker).
-- `local_model`: the model's name on that server, as `ollama list` shows it (for example
-  `gemma4:e4b`).
-- `local_context_tokens` (8,192): the context the server runs the model with. Each request is kept a
-  quarter under it, leaving the rest for the reply, and history gets a quarter of what's left. From
-  16,384 up, a turn gets Gemini's five rounds and longer lookups; under it, Gemma's three.
-- `local_max_concurrent` (1): replies worked on at once. One suits a single graphics card. Up to
-  twice that many wait for a slot; past that, a message is turned away like at the waiting-list door.
-- `local_timeout_seconds` (120): per request. The first request after a while also loads the model.
+- **At most at once** (1): replies worked on at once. One suits a single graphics card. Up to twice
+  that many wait for a slot; past that, a message is turned away like at the waiting-list door, or
+  passed to the next step.
+- **Timeout** (120 s from Setup): per request. The first request after a while also loads the
+  model, unless it's kept loaded.
+- **Context the server runs** (4,096; *Check* reads it from Ollama): each request is kept a
+  quarter under it, leaving the rest for the reply. From 16,384 up, a turn gets five rounds and
+  longer lookups; under it, three. Under 8,192, small-context mode (on the Lookups tab) offers only
+  the lookups a message's words point at, with short descriptions.
 
 **Gemma 4 is asked not to reason**, as on Google: a local Gemma 4 thinks before every answer unless
 told not to, which on `gemma4:e4b` meant about 900 output tokens a reply that nobody saw, and a
-slower answer.
-aichat sends `reasoning_effort: none` for it; a server that refuses that is asked again without it,
-and isn't sent it again. Other models keep their own default.
+slower answer. aichat sends `reasoning_effort: none` for it; a server that refuses that is asked
+again without it, and isn't sent it again. Other models keep their own default. Advanced's
+*Thinking* group changes which models get which level.
 
-**Loaded when the bot starts.** With a local model on this machine or its network (`localhost`,
-`host.docker.internal`, a private address or a Compose service name), aichat sends it a one-token
-request when the bot starts, so the server loads the model before anyone is waiting, and logs how
-long that took. Hosted gateways are left alone. Ollama unloads a model after five minutes unused,
-and loading `gemma4:e4b` took 38 seconds on the first test machine, so the next message pays that
-again. To keep it loaded, set `OLLAMA_KEEP_ALIVE` on the Ollama server, the same way as
-`OLLAMA_CONTEXT_LENGTH` below: `30m` for half an hour, or `-1` for as long as Ollama runs. The model
-holds its graphics memory for that long.
+**Loaded when the bot starts, and kept loaded.** With *Warm up at start* on, a server on this
+machine or its network gets a one-token request when the bot starts, so it loads the model before
+anyone is waiting, and the log says how long that took. Ollama unloads a model after five minutes
+unused, and loading `gemma4:e4b` took 38 seconds on the first test machine; *Keep the model loaded*
+(30 minutes after the last turn by default, or always) asks it to hold the model longer. The model
+holds its graphics memory for that long. The Overview shows whether it's loaded now.
 
 Local turns run beside Google's queue, not in it, so a slow local reply never holds up a Google one.
 Lookup planning and web search are Google features and are left out of local turns.
@@ -328,30 +456,29 @@ Lookup planning and web search are Google features and are left out of local tur
 #### Which model, on what hardware
 
 [Gemma 4](https://ollama.com/library/gemma4) is a good start: it supports tool calling, and it's
-the family the Gemma profile already uses. Sizes are approximate; `ollama ps` shows whether a loaded
+the family the Gemma preset already uses. Sizes are approximate; `ollama ps` shows whether a loaded
 model fits on the GPU (`100% GPU`) or spills onto the CPU, which is much slower.
 
-| Hardware | Model | Mode |
+| Hardware | Model | Preset |
 |---|---|---|
-| No graphics card | Google only. A CPU can run `gemma4:e2b`, but a reply takes tens of seconds. | Off, or Fallback at most |
-| 8–16 GB graphics card | `gemma4:e4b` (about 10 GB) | Fallback |
-| 24 GB or more | `gemma4:26b` (about 18 GB, quick: 4B parameters active per token) or `gemma4:31b` (about 20 GB, slower) | First |
+| No graphics card | Google only. A CPU can run `gemma4:e2b`, but a reply takes tens of seconds. | none, or Cloud first at most |
+| 8–16 GB graphics card | `gemma4:e4b` (about 10 GB) | Cloud first |
+| 24 GB or more | `gemma4:26b` (about 18 GB, quick: 4B parameters active per token) or `gemma4:31b` (about 20 GB, slower) | Local only, or a local step first |
 
 #### Context size: set it on the server
 
 **Ollama runs a model with only 4K tokens of context on a graphics card under 24 GB**, unless told
 otherwise, and quietly cuts a longer request down to fit: the reply then forgets the start of the
-conversation. aichat sends up to 6K at its default of 8,192. So
-either start Ollama with a bigger context, or lower `local_context_tokens` to match:
+conversation. So either start Ollama with a bigger context and set the provider's context to
+match, or leave both at 4,096:
 
 - Linux: `OLLAMA_CONTEXT_LENGTH=8192 ollama serve`, or `Environment="OLLAMA_CONTEXT_LENGTH=8192"` in
   its systemd service.
 - Windows and macOS: set `OLLAMA_CONTEXT_LENGTH` to `8192` as a user environment variable, then quit
   Ollama from the tray or menu bar and start it again.
 
-`ollama ps` shows the context a loaded model runs with. aichat logs a warning when the server
-counts far fewer tokens than it was sent, but only a clear cut shows that way; `scripts/live_check.py
-local` (see [Development](#development)) tells for sure.
+*Check* reads the context a loaded model runs with and warns when it's less than the provider is
+set to; *Test context* sends a long request and says whether it was cut. `ollama ps` shows it too.
 
 #### Reaching the server from Docker
 
@@ -380,148 +507,215 @@ and vLLM's on 8000. An address with no path gets `/v1` added.
 #### Hosted gateways
 
 [OpenRouter](https://openrouter.ai) (`https://openrouter.ai/api/v1`) and
-[ZenMux](https://zenmux.ai) (`https://zenmux.ai/api/v1`) speak the same protocol: put the
-gateway's key in `local_api_key` and its model ID in `local_model`. Unlike your own server, they
-have limits, so set them:
+[ZenMux](https://zenmux.ai) (`https://zenmux.ai/api/v1`) speak the same protocol: add one as an
+OpenAI-compatible provider with the gateway's key, and use its model ID in the step. Unlike your
+own server, they have limits, so put them on the step:
 
-- `local_requests_per_minute`: OpenRouter's free models allow 20.
-- `local_daily_limit`: OpenRouter's free models allow 50 a day, or 1,000 once you've bought $10 of
+- **Requests a minute**: OpenRouter's free models allow 20.
+- **Requests a day**: OpenRouter's free models allow 50 a day, or 1,000 once you've bought $10 of
   credits; for a paid model, whatever keeps you inside your spending limit. aichat's day ends at
   midnight US Pacific, like Google's; OpenRouter's at midnight UTC.
 
-When a limit is reached, or the gateway refuses, Google answers instead (if there's a key).
+When a limit is reached, or the gateway refuses, the next step answers.
+
+### Pictures, songs and speech (off by default)
+
+The Image, Song and Speech routes are off until you turn one on and give it a step. Then the chat
+model gets a tool for it (`make_image`, `make_song`, `say_aloud`) and uses it when someone asks for
+a picture, a song or something read aloud, through any of the four ways in. There is no new
+command. The reply goes out first; "Working on it…" follows, and is edited into the file when it's
+ready. A file over Discord's 10 MB limit is refused, and the next step is tried.
+
+**Find** (on Setup, or the Image, Song and Speech panels) looks for servers already running on this
+machine, at `host.docker.internal` and `localhost`, or at an address you type, and offers a route
+with ready steps in one click:
+
+| Server | Port | Gives |
+|---|---|---|
+| [ComfyUI](https://github.com/comfyanonymous/ComfyUI) | 8188 | an Image step for each Stable Diffusion checkpoint, with a ready workflow; a Song step when ACE-Step's nodes and checkpoint are there |
+| [Kokoro-FastAPI](https://github.com/remsky/Kokoro-FastAPI) | 8880 | a Speech step, with its voices |
+| [LocalAI](https://localai.io) | 8080 | an Image or Speech step for each model named for pictures or speech |
+
+Nothing is downloaded or installed: Find only offers what is already there.
+
+What each kind of provider does for media:
+
+- **OpenAI-compatible**: `POST /images/generations` (base64, or a URL to fetch) and
+  `POST /audio/speech`, as LocalAI, Kokoro-FastAPI and the hosted APIs answer.
+- **ComfyUI**: the step's workflow, in ComfyUI's API format (as ComfyUI exports it for the API), with the
+  placeholders below filled in. aichat queues it, waits for it and fetches the file.
+- **Custom HTTP**: the provider's method, URL and body template, and the file where the provider
+  says it is.
+- **Google**: an image model (`imagen-…`, or a Gemini image model) or a speech model, if your key
+  reaches one; *Check* lists them. Google's raw speech audio is wrapped as a WAV file.
+
+#### Placeholders
+
+Workflows, body templates and Custom HTTP URLs can hold these. A text that is only a placeholder,
+such as `"{seed}"`, becomes the value itself, so a number stays a number. Other `{names}` are left
+as they are.
+
+| Placeholder | Is |
+|---|---|
+| `{prompt}` | what to make, as the AI described it |
+| `{text}` | the words to read aloud, cut to the longest length |
+| `{lyrics}` | a song's lyrics, or the step's *lyrics for an instrumental* |
+| `{negative}` | the step's negative prompt |
+| `{seed}` | a random seed |
+| `{width}`, `{height}`, `{size}` | the step's size, such as 1024, 1024 and `1024x1024` |
+| `{steps}` | the step's sampling steps (20) |
+| `{seconds}` | a song's length (at most the step's longest, 60 s), or speech's longest (30 s) |
+| `{voice}`, `{speed}` | the step's voice and speed |
+| `{format}` | the file format: `png`, `flac` or `mp3` unless the step says otherwise |
+| `{model}` | the step's model |
+
+#### Guards
+
+Each media route has its own, in its panel:
+
+| | Image | Song | Speech |
+|---|---|---|---|
+| Per person per day | 5 | 2 | 20 |
+| Whole bot per day | 100 | 20 | 300 |
+| Cooldown per person, seconds | 60 | 300 | 30 |
+| Longest wait in line before "busy", seconds | 120 | 300 | 60 |
+
+- **Who may use it**: everyone, or only members with Manage Messages.
+- **Blocked words**: a built-in list, plus your own, one per line. A prompt with one is refused.
+- **Free the GPU first** (on): before a job, a chat model on a server on this machine is unloaded,
+  and after a ComfyUI job ComfyUI lets go of its own models, so a home graphics card never has to
+  hold both.
+- **Say "working on it"** (on).
+
+Each job is a turn record of its own, on the Overview.
+
+### Advanced
+
+Every built-in number and text the code uses, in groups, each showing its value now, with *Reset*
+beside it and a mark when it's changed: the system prompt's lines and their order, each lookup's
+description (the names stay), request sizes and timeouts, the token estimate, back-off and pacing,
+thinking levels by model, the reply lengths, and how long turn records are kept (30 days). A change
+counts from the bot's next turn, without a restart; a value that can't be used falls back to its
+default, with a warning in the log. Only changed values are stored.
+
+- **Debug footer**: in the channels listed, each reply ends with `-# model · seconds`.
+- **Outside lookups (GET)**: endpoints of your own the AI may read, each a lookup. A JSON list;
+  each item has a `name`, a `description` (how the AI knows when to use it), a `url` whose host is
+  fixed (parameters go after it), the `params` the AI may fill in, a `timeout` (1–60 s, 10 by
+  default) and `keep`, the characters of the answer kept (2,000 by default). aichat only sends
+  GET, doesn't follow redirects, and fills in only the named parameters:
+
+  ```json
+  [{"name": "weather", "description": "Today's weather in a city.",
+    "url": "https://example.com/weather?city={city}", "params": {"city": "The city."},
+    "timeout": 10, "keep": 2000}]
+  ```
+
+**Export** saves every setting, provider, route, step and fact as JSON, with keys left out (and any
+header value that isn't an `env:` or `file:` reference emptied), so the file can be shared.
+**Import** puts a file back: providers are matched by name and keep their keys, routes take the
+file's steps, and facts are replaced. A file with a mistake changes nothing.
 
 ### Quota protection
 
-The profile sets the per-model pacing and the daily stop (see [Profiles](#profiles)); the
-settings in the **Quota protection** section of the admin panel add to them. What the bot has
-actually spent, in requests and in input and output tokens, is visible under **Daily usage**.
+The steps' limits set the per-model pacing and the daily stop (see [Routing](#routing)); the
+**Limits** tab adds to them. What the bot has actually spent, in requests and in input and output
+tokens, is under **Daily usage**.
 
-**Request pacing** spaces out the actual API calls across every server this bot is in: 12 a minute
-per model on Gemini, 27 on Gemma, `requests_per_minute` (default 12) on Custom. On Custom, keep it
-just under your model's real per-minute quota, and raise it on a paid plan.
+**Request pacing** spaces out the actual API calls across every server this bot is in: on a Google
+step, the Limits tab's headroom (90%) below Google's per-minute limit, so 13 a minute on Gemini and
+27 on Gemma; on any other step, its own requests a minute.
 
 **It counts API requests, not replies.** A reply costs one request, plus one more for every round of
-tool use — so a reply that looks something up in your data typically costs 2, and a question that
-chains several lookups can cost 4 or 5. At the default of 12 that's roughly 6 lookup-style replies a
-minute. Budget for the requests, not the conversations.
+lookups — so a reply that looks something up in your data typically costs 2, and a question that
+chains several lookups can cost 4 or 5. Budget for the requests, not the conversations.
 
-It is also **per model**. The free tier meters each model ID separately, so a primary plus one
-fallback is two independent 15/min buckets rather than one. The bot prefers your primary and only
-spills over to a fallback when the primary's bucket is actually busy — so a quiet instance always
-gets your best model, and a busy one gets an answer instead of a wait. A model that answers with a
-per-minute 429 anyway (something else is using the same key, say) is left alone for as long as the
-error asks, up to a minute, so the next turn goes to the other model. A model that fails on
-Google's side (a 5xx error, or no answer before the per-request time runs out) is tried after the
-other one for a minute. Nothing waits for it: if it's the only one left, it's still tried.
+It is also **per model**. The free tier meters each model ID separately, so two Google steps are
+two independent buckets. A model that answers with a per-minute 429 anyway (something else is using
+the same key, say) is left alone for as long as the error asks, up to a minute, so the next turn
+goes to another step. A step that fails on the server's side (a 5xx, or no answer in time) is set
+aside for **Back-off after server errors** (1, 2, 5 and 15 minutes, one more each time it fails
+again in a row) and tried after the others meanwhile. One answer puts it straight back. Nothing
+waits for it: if it's the only one left, it's still tried.
 
-**Token pacing** (Gemini and Gemma) counts the input tokens sent to each model in the last minute,
-and holds a request until it fits under the profile's pace. Each request is sized before it is sent,
-from an estimate that counts digits one by one (Gemma's tokenizer gives every digit its own token),
-and the count Google reports afterwards corrects the estimate as the bot runs. A lookup whose result
-would push the next request past the profile's largest-request cap is cut short to fit, keeping its
-first rows (the list is already sorted by what was asked) and telling the AI how many were left out.
-On Gemma, which re-sends the whole conversation on each lookup, this is what keeps a "list all my
-cards" from turning into a request the free tier can never accept.
+**Token pacing** (where a step has input tokens a minute) counts the input tokens sent to each
+model in the last minute, and holds a request until it fits. Each request is sized before it is
+sent, from an estimate that counts digits one by one (Gemma's tokenizer gives every digit its own
+token), and the count the server reports afterwards corrects the estimate as the bot runs. A lookup
+whose result would push the next request past the step's largest request is cut short to fit,
+keeping its first rows (the list is already sorted by what was asked) and telling the AI how many
+were left out. On Gemma, which re-sends the whole conversation on each lookup, this is what keeps a
+"list all my cards" from turning into a request the free tier can never accept.
 
-**The waiting-list door: `max_wait_seconds`** (default 60). Replies are made one at a time, so a busy
-moment builds a line, and on a free key the line moves at the pace of the quota. Without a limit,
-the twentieth person waits minutes for "what's my best attack card?". The bot estimates how long a
-new message would wait (turns ahead of it, times how long a turn is taking: measured, or what the
-request and token pacing allow, whichever is slower) and, past this many seconds, turns it away:
-a ⏳ on a mention, a quiet note on `/chat`. That doesn't use up the person's cooldown, so they can
-try again as soon as the line is shorter. 0 turns the door off; the queue of 30 still applies.
+**The waiting-list door: Longest wait in line for chat** (60 s). Replies are made one at a time per
+provider, so a busy moment builds a line, and on a free key the line moves at the pace of the quota.
+The bot estimates how long a new message would wait (turns ahead of it, times how long a turn is
+taking: measured, or what the pacing allows, whichever is slower) and, past this, turns it away: a
+⏳ on a mention, a quiet note on `/chat`. That doesn't use up the person's cooldown, so they can try
+again as soon as the line is shorter. 0 turns the door off; the queue of 30 still applies. With
+Priority, a full Google line passes the turn to the next step instead, if there is one.
 
-**The daily stop** (Gemini and Gemma) stops sending to a model once it has made the profile's
-number of requests today: 475 on Gemini and 13,680 on Gemma, 95% of Google's daily limit, leaving
-room for anything else on the key. The other model carries on; when both have stopped, the bot
-answers with its "back tomorrow" line until Pacific midnight.
+**The daily stop** stops sending to a Google model once it has made the Limits tab's share (95%) of
+its requests a day: 475 on Gemini and 13,680 on Gemma, leaving room for anything else on the key.
+The other steps carry on; when all have stopped, the bot answers with its "back tomorrow" line
+until Pacific midnight. On any other step, its own requests a day is where it stops.
 
-**Daily exhaustion is handled separately**, because it's a different problem: a model that has spent
-its ~500-a-day allowance will keep saying so until the quota resets, and no amount of pacing helps.
+**Daily exhaustion is handled separately**, because it's a different problem: a model that has
+spent its daily allowance will keep saying so until the quota resets, and no amount of pacing helps.
 When a model reports its *daily* quota gone, the bot remembers and sorts it last for the rest of the
-day, so the chain stops opening every turn with a request that can only be rejected. Per-minute
-429s are deliberately not treated this way — those mean "wait a moment", not "come back tomorrow",
-and benching a good model over one busy minute would be far worse than the wasted retry.
+day, so a turn doesn't open with a request that can only be rejected. Per-minute 429s are
+deliberately not treated this way: those mean "wait a moment", not "come back tomorrow". This is
+kept in the database, so it survives a restart, and expires by itself at Pacific midnight. An
+exhausted model is *demoted, never dropped*: if it answers after all, the flag is cleared on the
+spot. Once **every** model is flagged, the bot answers with the "back tomorrow" line without making
+a request, and one turn every 30 minutes still tries, so the bot comes back by itself if a flag was
+wrong or you raised your quota mid-day. **Daily usage** shows which models are flagged.
 
-This is remembered in the database, so it survives a restart, and it expires by itself at Pacific
-midnight — a new day is simply a new row. An exhausted model is *demoted, never dropped*: that
-belief comes from a single API response, so it still gets tried as a last resort rather than risking
-an empty chain and a silent bot. If a flagged model answers after all, the flag is cleared on the
-spot. You can see which models are flagged under **Daily usage**.
+**Cooldown per person** (10 s) is the minimum gap between one person's messages, across every way
+in: one shared budget per person, so no way in is the cheap one. Messages sent too soon get a ⏳
+reaction, `/chat` a quiet note; neither costs a request. 0 turns it off. Separately, **each person
+can have only one message waiting at a time**, so one fast talker can't line up several turns ahead
+of everybody else. A message the bot ignores (in a channel it isn't allowed in) gets no reaction and
+doesn't use up the cooldown. This one is about **fairness, not quota**: the pacing already keeps the
+bot under your per-minute quota.
 
-Once **every** model in the chain is flagged, the bot answers with the "back tomorrow" line without
-making any request — trying models that have each just said "not until tomorrow" would only add
-rejected requests. One turn every 30 minutes still runs the chain as a probe, so the bot comes back
-by itself if a flag was wrong or you raised your quota mid-day (by enabling billing, say).
-
-**`user_cooldown_seconds`** (default 10) is the minimum gap between one person's messages, across
-**both** `/chat` and mentions/DMs — one shared budget per person. Previously `/chat` had a hardcoded
-5-second cooldown and the mention path had none at all, so mentioning the bot was the cheapest way
-for one person to drain a shared key; splitting the limit per path just relocates that problem.
-Mentions sent too soon get a ⏳ reaction, `/chat` gets a quiet ephemeral note — neither costs an API
-request. Set to 0 to disable.
-
-Separately from the cooldown, **each person can have only one message waiting at a time**: while
-their last message is still queued or being answered, another one gets the same ⏳ or note. The
-cooldown spaces out *arrivals*, but when replies are slow (a busy queue, a multi-lookup question),
-one fast talker could otherwise still line up several turns ahead of everybody else.
-
-A message the bot ignores — in a channel outside `allowed_channel_ids` — gets no reaction and does
-not use up the person's cooldown.
-
-This one is about **fairness, not quota**. The rate limiter already stops the bot bursting past your
-per-minute quota, and the daily budget covers the day; what the cooldown prevents is one fast talker
-filling the queue so everyone else waits behind them. That's why 10s is a reasonable default and
-going much higher buys little — see the note below.
-
-**`daily_request_budget`** (default 0 = no budget) stops the bot after a set number of API requests
-in a day, replying with a friendly "back tomorrow" line rather than failing. The count is stored in
-the database, so it survives a restart, and it resets at midnight US Pacific — the same moment
-Google's free daily quotas do. Set it if you'd rather the bot go quiet on its own terms than have
-every request start failing mid-conversation when the real quota runs out. The free tier gives
-roughly 500 requests/day *per Flash-Lite model*, so a primary and a fallback is ~1,000; the built-in
-profiles already stop each model a little short of its own limit.
-
-The budget is checked when a turn actually starts, not when the message arrives, so messages that
-were waiting in the queue when the budget ran out get the "back tomorrow" line instead of all
-running anyway. The one turn already running is allowed to finish, so the budget can overshoot by
-that turn's few requests rather than abandoning a reply it has already paid for.
-
-The budget is **global to the bot, not per Discord server**. It protects your API key, and the key
-is what all your servers share — so a busy server can spend the day's budget and a quiet one will
-find the bot resting. It's also global to the *host*: the day boundary is US Pacific regardless of
-where your server is or what timezone it's set to, because that's when Google's quota actually
-resets. A budget counting your local midnight would either free up while the real quota was still
-exhausted, or stay locked for hours after it had already refilled.
+**Chat requests per day, all models** (0: no limit) stops the bot after that many Google chat
+requests in a day, replying with a friendly "back tomorrow" line rather than failing. Steps that
+aren't Google's, and lookup planning, don't count. The count is stored in the database, so it
+survives a restart, and it resets at midnight US Pacific, when Google's free daily quotas do. It is
+checked when a turn starts, so messages waiting in the line when it runs out get the "back
+tomorrow" line; the one turn already running may finish, so it can overshoot by a few requests. It
+is **global to the bot, not per Discord server**: it protects your API key, which all your servers
+share.
 
 ## The log
 
 Every turn writes one line to the bot's log, under `ballsdex.packages.aichat`:
 
 ```
-Turn for alice (gemma) done in 35.2 s: answered by gemma-4-31b-it (after gemma-4-26b-a4b-it 503); 2 requests, lookups none, 1,412 in / 96 out tokens, plan: nothing to look up (chat at 0.94), in 0.31 s
+Turn for alice (google) done in 35.2 s: answered by gemma-4-31b-it (after gemma-4-26b-a4b-it 503); 2 requests, lookups none, 1,412 in / 96 out tokens, plan: nothing to look up (chat at 0.94), in 0.31 s
 Turn for bob (local) done in 9.1 s: answered by local:gemma4:e4b; 2 requests, lookups get_my_balance, 2,950 in / 41 out tokens, plan: not asked (local)
 ```
 
-- In brackets: the profile the turn ran under (`gemini`, `gemma`, `custom`), or `local`.
-- `answered by`: the model whose reply was sent, `+search` when it searched the web. The models
-  that failed before it follow, each with why: the HTTP status (`503`, `429`, `429 daily`, `400`),
-  `timeout`, `too large` (over the request cap) or the network error.
+- In brackets: the provider whose line the turn ran in.
+- `answered by`: the model whose reply was sent, `+search` when it searched the web; a step that
+  isn't Google's shows as `<provider>:<model>`. The models that failed before it follow, each with
+  why: the HTTP status (`503`, `429`, `429 daily`, `400`), `timeout`, `too large` (over the request
+  cap) or the network error.
 - `requests` counts every request, the failed ones too; the tokens are Google's or the server's
   own count where it gave one. `(1 came back empty)`: a reply with neither text nor a lookup,
   which is asked again once.
-- `lookups`: the tools the answering model called, in order; `(planned)` marks one lookup planning
+- `lookups`: the lookups the answering model used, in order; `(planned)` marks one lookup planning
   ran first.
 - `gave up` instead of `done`: every round was used up, or the reply came back empty twice, and
   the user got the "tangled up" apology.
 - When no model answers, the line is a warning, `failed` or `was cancelled (job timeout?)`, ending
-  in `not answered (…)` with every failure. Then comes the usual reply about why, and with a local
-  model, the line for its own try.
+  in `not answered (…)` with every failure.
 
-A model that fails on the server's side (a 5xx, or no answer in time) is tried after the others
-for a minute, then 2, 5 and 15 minutes if it keeps failing, and back to a minute once it answers.
-The warning for each failure says for how long.
+The same turn is kept as a **turn record**: way in, server, outcome, who answered and who failed,
+requests, empty replies, lookups, tokens, seconds and any file made. The Overview shows the last
+50, and **Turns** in the admin panel all of them, for 30 days (Advanced changes how long). A media
+job that fails logs each step's reason.
 
 In the admin panel, **AI chat messages** shows each stored reply's model, and can be filtered by it.
 
@@ -537,7 +731,7 @@ uv run --group dev pytest
 
 Two scripts check the caps against reality:
 
-- `scripts/measure_tokens.py` runs the real client under each built-in profile against a dummy
+- `scripts/measure_tokens.py` runs the real client under each free preset against a dummy
   world, and prints the input tokens of every request it would send, by aichat's estimate and, given
   Gemma 4's tokenizer files, by the real count.
 - `scripts/live_check.py` sends a few requests per built-in model with your own key

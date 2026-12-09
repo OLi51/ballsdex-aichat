@@ -410,3 +410,11 @@ async def test_the_bot_reports_dms_and_models_set_aside():
     html_rows = await sync_to_async(pages.overview)(config)
     assert html_rows["providers"][0].aside[0][0] == "primary"
     cog.queue("google").stop()
+
+
+def test_the_page_shows_the_packages_own_version():
+    import tomllib
+    from pathlib import Path
+
+    project = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pages.VERSION == project["project"]["version"]
