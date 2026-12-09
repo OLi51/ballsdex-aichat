@@ -188,7 +188,7 @@ each route's state, and the one **Save** for everything.
 | Conversation | Personality, facts, history, reply length, mentions, replies, DMs, allowed channels. |
 | Lookups | Which lookups the AI may use; lookup planning; small-context mode; rounds and rows. |
 | Limits | The cooldown, the waiting-list door, the daily request limit, back-off, headroom and the daily stop. See [Quota protection](#quota-protection). |
-| Advanced | Every built-in number and text; messages and touches; outside lookups (GET and POST); a debug footer; export and import. See [Advanced](#advanced). |
+| Advanced | Every built-in number and text; messages and touches; outside lookups (GET and POST) and edit endpoints, both marked danger; a debug footer; export and import. See [Advanced](#advanced). |
 
 A tab with a mistake on it opens by itself after a Save. **A saved key is never shown again**: the
 box shows only its last four characters. Leave it empty to keep the key, type a new one to replace
@@ -647,6 +647,32 @@ default, with a warning in the log. Only changed values are stored.
     "url": "https://shop.example/api/search", "method": "POST", "reads_only": true,
     "params": {"item": "The item."}, "body": {"query": {"text": "{item}"}, "limit": 5},
     "headers": {"Authorization": "env:SHOP_TOKEN"}, "per_day": 200}]
+  ```
+
+  Outside lookups are marked **danger** on the page: an answer goes to the AI as it comes, so text
+  in it can try to steer the AI (prompt injection). What that can reach is what you gave it: the
+  speaker's own lookups, the switched-on global ones, your other outside lookups and, if on, your
+  edit endpoints. aichat itself still can't change the game's data, and a lookup runs no code on
+  the bot's machine. List only endpoints whose answers you trust.
+
+- **Allow edit endpoints** (off, marked **danger**): lets the outside lookups marked
+  `"reads_only": false` run. An edit endpoint is a `POST`, `PUT` or `PATCH` to an endpoint of yours
+  that changes something (renaming a team on your site, say), called when the AI decides a message
+  asks for it. It's written like a POST lookup, and the AI is told it changes something and to use
+  it only when asked for exactly that. Its toggles, each settable:
+  - `who`: `"managers"` by default (members with Manage Messages, so not in DMs), or `"everyone"`;
+  - `per_person`: calls a person a day (5 by default; 0 is no cap);
+  - `per_day`: calls in all a day (20 by default).
+
+  With the switch off, edit endpoints are never offered, whatever the list says. Each call is
+  logged as a warning, with who asked (`Edit endpoint rename: PATCH site.example answered 200,
+  31 bytes in 0.2 s; sent name='Bolts'; asked by <@123>`):
+
+  ```json
+  [{"name": "rename_team", "description": "Renames the speaker's team on the website.",
+    "url": "https://site.example/api/team", "method": "PATCH", "reads_only": false,
+    "params": {"name": "The new name."}, "headers": {"Authorization": "env:SITE_TOKEN"},
+    "who": "everyone", "per_person": 2}]
   ```
 
 **Export** saves every setting, provider, route, step and fact as JSON, with keys left out (and any

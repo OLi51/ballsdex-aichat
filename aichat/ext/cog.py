@@ -885,6 +885,7 @@ class AIChat(commands.Cog):
             bot_commands=await _command_rows(self.bot) if config.allow_commands_lookup else None,
             media=tuple(turn.media),
             on_media=functools.partial(self._media_call, turn) if turn.media else None,
+            can_manage=turn.can_manage,
         )
         if lane.provider.google:
             return await run_chat(

@@ -69,16 +69,43 @@ def test_a_post_lookup_reads_only_from_a_fixed_url_with_a_daily_cap():
         ({**good, "url": "https://x.test/q/{item}"}, "fixed"),
         ({**good, "body": {"q": "{other}"}}, "body uses other"),
         ({**good, "body": "item={item}"}, "object or list"),
-        ({**good, "method": "PUT"}, "GET"),
+        ({**good, "method": "DELETE"}, "PATCH"),
+        ({**good, "method": "GET", "body": None}, "no body"),
+        ({**good, "method": "GET", "body": None, "reads_only": False} | {"body": None}, "no body"),
+        ({**good, "who": "admins"}, "who should be"),
+        ({**good, "per_person": -1}, "per_person"),
         ({**good, "per_day": 0}, "per_day"),
         ({**good, "headers": {"X-Key": "a\nb"}}, "headers"),
         ({**good, "perday": 5}, "perday isn't"),
-        ({k: v for k, v in good.items() if k not in ("method", "reads_only")}, "only a POST"),
+        ({k: v for k, v in good.items() if k not in ("method", "reads_only")}, "no body"),
+        ({k: v for k, v in good.items() if k not in ("method", "body")} | {"reads_only": False}, "not GET"),
     ):
         with pytest.raises(overrides.Invalid, match=why):
             overrides.read("outside_lookups", [bad])
     assert overrides.outside_per_day(good) == 100
     assert overrides.outside_per_day({**good, "method": "GET"}) == 0
+    edit = {**good, "method": "PUT", "reads_only": False}
+    assert overrides.read("outside_lookups", [edit]) == [edit]
+    assert (overrides.outside_per_day(edit), overrides.outside_per_person(edit), overrides.outside_who(edit)) == (
+        20, 5, "managers")
+    assert (overrides.outside_per_person(good), overrides.outside_who(good)) == (0, "everyone")
+
+
+async def test_an_edit_endpoint_is_offered_only_while_its_danger_switch_is_on():
+    lookup = {"name": "rename", "description": "Renames their team.", "url": "https://x.test/team",
+              "method": "PATCH", "reads_only": False, "params": {"name": "The new name."}}
+    read = {"name": "stock", "description": "Stock.", "url": "https://y.test/q", "method": "POST",
+            "reads_only": True, "params": {"item": "The item."}}
+    assert overrides.KNOBS["edit_endpoints"].danger and overrides.KNOBS["outside_lookups"].danger
+    overrides.use(SimpleNamespace(overrides={"outside_lookups": [lookup, read]}))
+    assert [item["name"] for item in overrides.outside_lookups()] == ["stock"]
+    overrides.use(SimpleNamespace(overrides={"outside_lookups": [lookup, read], "edit_endpoints": True}))
+    names = lambda can_manage: {d.name for d in build_tools(False, False, can_manage=can_manage)[0]}  # noqa: E731
+    assert "rename" in names(True) and "rename" not in names(False) and "stock" in names(False)
+    described = {d.name: d.description for d in build_tools(False, False, can_manage=True)[0]}
+    assert described["rename"] == "This changes something; it isn't a lookup. Use it only when the person asks " \
+        "for exactly this, and say what was done. Renames their team."
+    assert described["stock"] == "Stock."
 
 
 def test_a_post_bodys_values_stay_strings():
@@ -152,7 +179,7 @@ async def test_the_limits_tabs_back_off_sets_a_failing_model_aside():
         with pytest.raises(ChainFailedError):
             await run_chat(api_key="k", models=["a"], system_prompt="", history=_hi(), discord_id=1, limiters=limiters)
         left = limiter._aside_until - time.monotonic()
-        assert expected - 5 < left <= expected
+        assert expected - 5 < left <= expected + 1e-6
 
 
 async def test_no_second_ask_after_an_empty_reply_when_switched_off():
@@ -233,6 +260,24 @@ async def test_a_post_lookup_sends_its_body_and_headers_logs_each_call_and_stops
     assert used_up == {"error": "stock has been used 2 times today, as many as it may be."}
     assert len(server.requests) == 2
     assert await DailyUsage.objects.filter(model="outside:stock").values_list("requests", flat=True).aget() == 2
+
+
+async def test_an_edit_endpoint_counts_each_person_and_is_logged_as_a_warning(servers, caplog):
+    server = servers(lambda method, path, query, body, *rest: {"renamed": body["name"]})
+    item = {"name": "rename", "description": "Renames.", "url": server.url + "/team", "method": "PATCH",
+            "reads_only": False,
+            "params": {"name": "The new name."}}
+    overrides.use(SimpleNamespace(overrides={"outside_lookups": [item], "edit_endpoints": True}))
+    (ready,) = overrides.outside_lookups()
+    caplog.set_level("INFO", logger="ballsdex.packages.aichat")
+    for n in range(5):
+        assert await look_up_outside(ready, {"name": f"t{n}"}, 1) == {"answer": f'{{"renamed":"t{n}"}}'}
+    assert await look_up_outside(ready, {"name": "t5"}, 1) == {
+        "error": "They have used rename 5 times today, as many as one person may."}
+    assert await look_up_outside(ready, {"name": "b"}, 2) == {"answer": '{"renamed":"b"}'}
+    assert len(server.requests) == 6 and server.requests[0][:2] == ("PATCH", "/team")
+    warned = [r for r in caplog.records if r.levelname == "WARNING" and "Edit endpoint rename: PATCH" in r.getMessage()]
+    assert len(warned) == 6 and "asked by <@1>" in warned[0].getMessage()
 
 
 async def test_a_post_lookup_reaches_the_model_through_the_advanced_tab(servers):

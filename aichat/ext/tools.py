@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -22,7 +23,7 @@ from settings.models import settings
 
 from .. import overrides
 from ..addresses import resolve_secret
-from ..models import DailyUsage
+from ..models import DailyUsage, Status
 from ..overrides import TOOL_DESCRIPTIONS
 from ..presets import IMAGE, SONG, SPEECH
 from .quota import quota_day
@@ -717,11 +718,18 @@ def outside_names() -> set[str]:
     return {item["name"] for item in overrides.outside_lookups()}
 
 
+# What the model is told first about an edit endpoint (Advanced: Allow edit endpoints).
+EDIT_NOTE = (
+    "This changes something; it isn't a lookup. Use it only when the person asks for exactly this, and say "
+    "what was done. "
+)
+
+
 def _decl_outside(item: dict) -> types.FunctionDeclaration:
     properties = {name: {"type": "string", "description": text} for name, text in item["params"].items()}
     return types.FunctionDeclaration(
         name=item["name"],
-        description=item["description"],
+        description=(EDIT_NOTE if item.get("edit") else "") + item["description"],
         parameters_json_schema={"type": "object", "properties": properties, "required": sorted(properties)},
     )
 
@@ -765,10 +773,33 @@ async def _count_outside(name: str):
     await DailyUsage.objects.filter(pk=row.pk).aupdate(requests=F("requests") + 1)
 
 
-async def look_up_outside(item: dict, args: dict) -> dict:
+# Each person's calls today, by lookup: one Status row a day, "outside:<date>", {"<name>:<id>": calls}.
+_person_lock = asyncio.Lock()
+
+
+async def _count_person(name: str, discord_id: int, cap: int) -> bool:
+    """Count one call by this person, or False when they have made today's `cap` already."""
+    today = f"outside:{quota_day().isoformat()}"
+    key = f"{name}:{discord_id}"
+    async with _person_lock:
+        await Status.objects.filter(name__startswith="outside:").exclude(name=today).adelete()
+        row, _ = await Status.objects.aget_or_create(name=today)
+        calls = dict(row.value or {})
+        if calls.get(key, 0) >= cap:
+            return False
+        calls[key] = calls.get(key, 0) + 1
+        row.value = calls
+        await row.asave(update_fields=["value", "updated_at"])
+    return True
+
+
+async def look_up_outside(item: dict, args: dict, discord_id: int | None = None) -> dict:
     name, method, params = item["name"], item.get("method", "GET"), item["params"]
-    per_day = item.get("per_day", 0)
+    per_day, per_person = item.get("per_day", 0), item.get("per_person", 0)
     try:
+        if per_person and discord_id is not None and not await _count_person(name, discord_id, per_person):
+            log.info(f"Outside lookup {name}: <@{discord_id}> has used today's {per_person}")
+            return {"error": f"They have used {name} {per_person} times today, as many as one person may."}
         if per_day and await _outside_spent(name) >= per_day:
             log.info(f"Outside lookup {name}: its {per_day} a day are used up")
             return {"error": f"{name} has been used {per_day} times today, as many as it may be."}
@@ -777,12 +808,17 @@ async def look_up_outside(item: dict, args: dict) -> dict:
         # The count is bookkeeping: a database hiccup doesn't stop the lookup.
         log.warning(f"Couldn't count outside lookup {name}: {e!r}")
     headers = {key: resolve_secret(value) for key, value in (item.get("headers") or {}).items()}
-    if method == "POST":
-        url, body = item["url"], outside_body(item.get("body"), args, params)
-    else:
+    if method == "GET":
         url, body = outside_url(item["url"], args, params), None
+    else:
+        url, body = item["url"], outside_body(item.get("body"), args, params)
     sent = ", ".join(f"{key}={str(args.get(key, ''))[:60]!r}" for key in params) or "nothing"
+    if discord_id is not None:
+        sent += f"; asked by <@{discord_id}>"
     where = f"{method} {urlsplit(item['url']).netloc}"
+    # An edit endpoint's calls stand out in the log.
+    say = log.warning if item.get("edit") else log.info
+    kind = "Edit endpoint" if item.get("edit") else "Outside lookup"
     timeout = aiohttp.ClientTimeout(total=item["timeout"])
     started = time.monotonic()
     try:
@@ -792,10 +828,10 @@ async def look_up_outside(item: dict, args: dict) -> dict:
                 raw = await response.content.read(OUTSIDE_MAX_BYTES)
                 status = response.status
     except (aiohttp.ClientError, TimeoutError) as e:
-        log.info(f"Outside lookup {name}: {where} couldn't be reached ({type(e).__name__}); sent {sent}")
+        say(f"{kind} {name}: {where} couldn't be reached ({type(e).__name__}); sent {sent}")
         return {"error": f"{name} couldn't be reached ({type(e).__name__})."}
     seconds = time.monotonic() - started
-    log.info(f"Outside lookup {name}: {where} answered {status}, {len(raw):,} bytes in {seconds:.1f} s; sent {sent}")
+    say(f"{kind} {name}: {where} answered {status}, {len(raw):,} bytes in {seconds:.1f} s; sent {sent}")
     if not 200 <= status < 300:
         return {"error": f"{name} answered {status}."}
     text = raw.decode("utf-8", errors="replace")
@@ -898,6 +934,7 @@ def build_tools(
     small: bool = False,
     question: str | None = None,
     media: tuple[str, ...] = (),
+    can_manage: bool = False,
 ) -> tuple[list[types.FunctionDeclaration], set[str]]:
     """
     Build the tool set for a request based on the owner's settings.
@@ -920,7 +957,8 @@ def build_tools(
 
     `media` (2.0.0): the kinds of file this person may ask for (image, song, speech), each a tool.
 
-    The owner's outside lookups (Advanced) are always added, and every description is Advanced's.
+    The owner's outside lookups (Advanced) are added, those for managers only when the speaker has
+    Manage Messages (`can_manage`), and every description is Advanced's.
     """
     decls = [_decl_collection(rows_default, rows_max), _decl_instances(rows_default, rows_max)]
     if commands:
@@ -936,7 +974,11 @@ def build_tools(
     if fact_titles:
         decls.append(_decl_facts(tuple(fact_titles), short=small))
     decls += [_MEDIA_DECLS[kind] for kind in (IMAGE, SONG, SPEECH) if kind in media]
-    decls += [_decl_outside(item) for item in overrides.outside_lookups()]
+    decls += [
+        _decl_outside(item)
+        for item in overrides.outside_lookups()
+        if item["who"] == "everyone" or can_manage
+    ]
     decls = [_described(d) for d in decls]
     allowed = {d.name for d in decls}
     if small:
@@ -952,7 +994,7 @@ async def dispatch(name: str, args: dict, ctx: ToolContext) -> dict:
     if not handler:
         outside = next((item for item in overrides.outside_lookups() if item["name"] == name), None)
         if outside is not None:
-            return await look_up_outside(outside, args)
+            return await look_up_outside(outside, args, ctx.discord_id)
         return {"error": f"Unknown tool {name}"}
     try:
         if name in _CTX_AWARE:

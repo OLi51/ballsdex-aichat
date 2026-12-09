@@ -152,6 +152,8 @@ class Knob:
     help: str = ""
     minimum: float | None = None
     maximum: float | None = None
+    # Shown with a danger mark on the page: a switch that lets the AI do more than read.
+    danger: bool = False
 
 
 GROUPS = (
@@ -340,6 +342,17 @@ def _knobs() -> list[Knob]:
             "Channel IDs separated by semicolons. Each reply there ends with -# model · seconds.",
         ),
         Knob(
+            "edit_endpoints",
+            "Outside lookups",
+            "Allow edit endpoints",
+            False,
+            BOOL,
+            'Lets the outside lookups marked "reads_only": false run: endpoints of yours that change things, '
+            "called when the AI decides a message asks for it. Off: they are never offered, whatever the list "
+            "says. On, each still has its who, per_person and per_day.",
+            danger=True,
+        ),
+        Knob(
             "outside_lookups",
             "Outside lookups",
             "Outside lookups (GET and POST)",
@@ -350,7 +363,11 @@ def _knobs() -> list[Knob]:
             '{"name": "weather", "description": "Today\'s weather in a city.", '
             '"url": "https://example.com/weather?city={city}", "params": {"city": "The city."}, '
             '"timeout": 10, "keep": 2000}. A POST one has a fixed url, its parameters in a "body" '
-            'template, "reads_only": true, and "per_day" (100 by default).',
+            'template, "reads_only": true, and "per_day" (100 by default). An edit endpoint is POST, PUT or '
+            'PATCH with "reads_only": false, and runs only while Allow edit endpoints is on. An answer goes to '
+            "the AI as it comes: text in it can try to steer the AI (prompt injection), so list only endpoints "
+            "whose answers you trust.",
+            danger=True,
         ),
     ]
     return knobs + _touches()
@@ -568,9 +585,14 @@ OUTSIDE_KEEP_MAX = 20_000
 # A POST lookup always has a daily cap (a GET one only if the owner gives it one).
 OUTSIDE_POST_PER_DAY = 100
 OUTSIDE_PER_DAY_MAX = 10_000
+# An edit endpoint ("reads_only": false): its defaults are tighter.
+EDIT_PER_DAY = 20
+EDIT_PER_PERSON = 5
+WHO = ("everyone", "managers")
+OUTSIDE_METHODS = ("GET", "POST", "PUT", "PATCH")
 OUTSIDE_KEYS = {
     "name", "description", "url", "params", "timeout", "keep", "on",
-    "method", "body", "reads_only", "headers", "per_day",
+    "method", "body", "reads_only", "headers", "per_day", "who", "per_person",
 }
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 
@@ -583,9 +605,29 @@ def body_placeholders(body) -> set[str]:
     return set().union(*(body_placeholders(part) for part in parts))
 
 
+def is_edit(item: dict) -> bool:
+    """Whether a lookup is an edit endpoint: one the owner marked "reads_only": false."""
+    return item.get("reads_only") is False
+
+
 def outside_per_day(item: dict) -> int:
-    """A lookup's daily cap: its own, or 100 for a POST one; 0 is none."""
-    return item.get("per_day", OUTSIDE_POST_PER_DAY if item.get("method") == "POST" else 0)
+    """A lookup's daily cap for the whole bot: its own, or 20 for an edit endpoint, 100 for another
+    POST one; 0 is none (only GET may have none)."""
+    if is_edit(item):
+        default = EDIT_PER_DAY
+    else:
+        default = 0 if item.get("method", "GET") == "GET" else OUTSIDE_POST_PER_DAY
+    return item.get("per_day", default)
+
+
+def outside_per_person(item: dict) -> int:
+    """A lookup's daily cap per person: its own, or 5 for an edit endpoint; 0 is none."""
+    return item.get("per_person", EDIT_PER_PERSON if is_edit(item) else 0)
+
+
+def outside_who(item: dict) -> str:
+    """Who may have the AI use it: its own, or members with Manage Messages for an edit endpoint."""
+    return item.get("who", "managers" if is_edit(item) else "everyone")
 
 
 def _check_outside(items: list):
@@ -612,20 +654,25 @@ def _check_outside(items: list):
         if "{" in (urlsplit(url).netloc or "{"):
             raise Invalid(f"{where}: the address's host is fixed; parameters go after it.")
         method = item.get("method", "GET")
-        if method not in ("GET", "POST"):
-            raise Invalid(f'{where}: method should be "GET" or "POST".')
-        if method == "POST":
-            if item.get("reads_only") is not True:
+        if method not in OUTSIDE_METHODS:
+            raise Invalid(f'{where}: method should be "GET", "POST", "PUT" or "PATCH".')
+        if method != "GET":
+            if not isinstance(item.get("reads_only"), bool):
                 raise Invalid(
-                    f'{where}: a POST lookup needs "reads_only": true, your word that the endpoint only reads '
-                    "and changes nothing. aichat's lookups never change anything."
+                    f'{where}: a {method} lookup needs "reads_only": true, your word that the endpoint only '
+                    'reads and changes nothing, or "reads_only": false for an edit endpoint, which runs only '
+                    "while Allow edit endpoints is on."
                 )
             if _PLACEHOLDER_RE.search(url):
-                raise Invalid(f"{where}: a POST lookup's url is fixed; its parameters go in the body.")
+                raise Invalid(f"{where}: a {method} lookup's url is fixed; its parameters go in the body.")
             if item.get("body") is not None and not isinstance(item["body"], (dict, list)):
                 raise Invalid(f"{where}: body should be a JSON object or list.")
         elif "body" in item:
-            raise Invalid(f"{where}: only a POST lookup has a body.")
+            raise Invalid(f"{where}: a GET lookup has no body; its parameters go in the url.")
+        elif item.get("reads_only") is False:
+            raise Invalid(f'{where}: an edit endpoint is POST, PUT or PATCH, not GET.')
+        if outside_who(item) not in WHO:
+            raise Invalid(f'{where}: who should be "everyone" or "managers" (members with Manage Messages).')
         params = item.get("params", {})
         if not isinstance(params, dict) or not all(
             isinstance(k, str) and re.match(r"^[a-z_]+$", k) and isinstance(v, str) for k, v in params.items()
@@ -643,9 +690,12 @@ def _check_outside(items: list):
             for k, v in headers.items()
         ):
             raise Invalid(f'{where}: headers should be {{"Name": "value"}}; a value may be env:NAME or file:/path.')
-        per_day, low = outside_per_day(item), 1 if method == "POST" else 0
-        if isinstance(per_day, bool) or not isinstance(per_day, int) or not low <= per_day <= OUTSIDE_PER_DAY_MAX:
-            raise Invalid(f"{where}: per_day should be a whole number from {low} to {OUTSIDE_PER_DAY_MAX:,}.")
+        for key, number, low in (
+            ("per_day", outside_per_day(item), 0 if method == "GET" else 1),
+            ("per_person", outside_per_person(item), 0),
+        ):
+            if isinstance(number, bool) or not isinstance(number, int) or not low <= number <= OUTSIDE_PER_DAY_MAX:
+                raise Invalid(f"{where}: {key} should be a whole number from {low} to {OUTSIDE_PER_DAY_MAX:,}.")
         for key, low, high in (("timeout", 1, 60), ("keep", 100, OUTSIDE_KEEP_MAX)):
             number = item.get(key, low)
             if isinstance(number, bool) or not isinstance(number, int) or not low <= number <= high:
@@ -686,17 +736,24 @@ _CHECKS = {
 
 
 def outside_lookups() -> list[dict]:
-    """The owner's outside lookups that are on, each with its method, timeout, cap and how much it keeps."""
+    """
+    The owner's outside lookups that are on, each with its method, timeout, caps, who and how much it
+    keeps. Edit endpoints only while Allow edit endpoints is on.
+    """
+    edits_allowed = value("edit_endpoints")
     return [
         {
             **item,
             "method": item.get("method", "GET"),
             "params": dict(item.get("params") or {}),
             "headers": dict(item.get("headers") or {}),
+            "edit": is_edit(item),
+            "who": outside_who(item),
             "per_day": outside_per_day(item),
+            "per_person": outside_per_person(item),
             "timeout": item.get("timeout") or OUTSIDE_TIMEOUT,
             "keep": item.get("keep") or OUTSIDE_KEEP,
         }
         for item in value("outside_lookups")
-        if item.get("on", True)
+        if item.get("on", True) and (edits_allowed or not is_edit(item))
     ]

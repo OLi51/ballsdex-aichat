@@ -534,6 +534,7 @@ async def run_chat(
     reply_tokens: int | None = None,
     media: tuple[str, ...] = (),
     on_media: Callable[[str, dict], Awaitable[dict]] | None = None,
+    can_manage: bool = False,
 ) -> tuple[str, Path | None]:
     """
     Runs one full turn of conversation against Gemini and returns (reply text, optional image
@@ -615,6 +616,7 @@ async def run_chat(
         small=profile.small_context,
         question=_latest_text(history),
         media=tuple(media) if on_media is not None else (),
+        can_manage=can_manage,
     )
     ctx = ToolContext(
         facts=facts,

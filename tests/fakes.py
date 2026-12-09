@@ -511,6 +511,12 @@ class MediaServer:
             def do_POST(self):
                 self._answer("POST")
 
+            def do_PUT(self):
+                self._answer("PUT")
+
+            def do_PATCH(self):
+                self._answer("PATCH")
+
             def log_message(self, *args):
                 pass
 

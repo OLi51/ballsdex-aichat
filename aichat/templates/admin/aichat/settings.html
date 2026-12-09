@@ -347,10 +347,13 @@
         The host is fixed; only the declared parameters are filled in, after it. A POST lookup's url is fixed too:
         its parameters go in a "body" template, it needs "reads_only": true (your word that it changes nothing),
         and it may be called "per_day" times a day (100 by default). Each call is logged and counted in Daily
-        usage.</p>{% endif %}
+        usage. An edit endpoint is POST, PUT or PATCH with "reads_only": false: it runs only while Allow edit
+        endpoints is on, for "who" ("managers" by default: members with Manage Messages, so not in DMs; or
+        "everyone"), "per_person" times a person a day (5) and "per_day" times in all (20), and each call is
+        logged as a warning.</p>{% endif %}
       {% for item in items %}
         <div class="aichat-row{% if item.box.errors %} aichat-error{% endif %}">
-          <div class="aichat-label">{{ item.box.label_tag }}{% if item.changed %} <span class="aichat-badge">changed</span>{% endif %}
+          <div class="aichat-label">{{ item.box.label_tag }}{% if item.knob.danger %} <span class="aichat-badge aichat-failing">danger</span>{% endif %}{% if item.changed %} <span class="aichat-badge">changed</span>{% endif %}
             <div><button type="button" class="button aichat-reset" data-for="{{ item.box.id_for_label }}">Reset</button></div></div>
           <div>{{ item.box }}{% if item.knob.help %}<div class="help">{{ item.knob.help }}</div>{% endif %}{{ item.box.errors }}</div>
         </div>
